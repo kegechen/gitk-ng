@@ -1,0 +1,160 @@
+#include "Git.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QProcessEnvironment>
+#include <QStandardPaths>
+#include <memory>
+
+namespace Git {
+
+QString Result::errorText() const
+{
+    QString e = QString::fromUtf8(err).trimmed();
+    if (e.isEmpty())
+        e = QString::fromUtf8(out).trimmed();
+    if (e.isEmpty())
+        e = QStringLiteral("git 退出码 %1").arg(exitCode);
+    return e;
+}
+
+QString program()
+{
+    static const QString prog = [] {
+        const QString env = qEnvironmentVariable("GITK_NG_GIT");
+        if (!env.isEmpty())
+            return env;
+        const QString found = QStandardPaths::findExecutable(QStringLiteral("git"));
+        if (found.isEmpty())
+            return QStringLiteral("git");
+        const QFileInfo fi(found);
+        const QDir dir = fi.absoluteDir();
+        if (dir.dirName().compare(QLatin1String("cmd"), Qt::CaseInsensitive) == 0) {
+            for (const char* sub : {"../mingw64/bin/git.exe", "../clangarm64/bin/git.exe", "../mingw32/bin/git.exe"}) {
+                const QString c = QDir::cleanPath(dir.absoluteFilePath(QLatin1String(sub)));
+                if (QFileInfo::exists(c))
+                    return c;
+            }
+        }
+        return fi.absoluteFilePath();
+    }();
+    return prog;
+}
+
+static const QProcessEnvironment& environment()
+{
+    static const QProcessEnvironment env = [] {
+        QProcessEnvironment e = QProcessEnvironment::systemEnvironment();
+        e.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0")); // read-only: never touch the index
+        e.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+        e.insert(QStringLiteral("GIT_PAGER"), QStringLiteral("cat"));
+        const QFileInfo gi(program());
+        if (gi.isAbsolute()) {
+            // Mimic the cmd\git.exe launcher: make git's own tool dirs visible to child processes.
+            const QDir bin = gi.absoluteDir();
+            QStringList extra{QDir::toNativeSeparators(bin.absolutePath())};
+            const QString usrBin = QDir::cleanPath(bin.absoluteFilePath(QStringLiteral("../../usr/bin")));
+            if (QFileInfo::exists(usrBin + QStringLiteral("/sh.exe")))
+                extra << QDir::toNativeSeparators(usrBin);
+            e.insert(QStringLiteral("PATH"), extra.join(QLatin1Char(';')) + QLatin1Char(';') + e.value(QStringLiteral("PATH")));
+        }
+        return e;
+    }();
+    return env;
+}
+
+QStringList baseArgs()
+{
+    return {QStringLiteral("-c"), QStringLiteral("core.quotepath=false"),
+            QStringLiteral("-c"), QStringLiteral("log.showSignature=false"),
+            QStringLiteral("-c"), QStringLiteral("color.ui=false"),
+            QStringLiteral("-c"), QStringLiteral("i18n.logOutputEncoding=UTF-8")};
+}
+
+void setup(QProcess& p, const QString& workDir)
+{
+    p.setProgram(program());
+    p.setProcessEnvironment(environment());
+    p.setStandardInputFile(QProcess::nullDevice());
+    if (!workDir.isEmpty())
+        p.setWorkingDirectory(workDir);
+}
+
+Result run(const QStringList& args, const QString& workDir, int timeoutMs)
+{
+    QProcess p;
+    setup(p, workDir);
+    p.setArguments(baseArgs() + args);
+    p.start();
+    Result r;
+    if (!p.waitForStarted(15000)) {
+        r.err = p.errorString().toUtf8();
+        return r;
+    }
+    if (!p.waitForFinished(timeoutMs)) {
+        p.kill();
+        p.waitForFinished(2000);
+        r.err = "timeout";
+        return r;
+    }
+    r.out = p.readAllStandardOutput();
+    r.err = p.readAllStandardError();
+    r.exitCode = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+    return r;
+}
+
+QProcess* runAsync(const QStringList& args, const QString& workDir, QObject* context, Callback cb)
+{
+    auto* p = new QProcess(context);
+    setup(*p, workDir);
+    p->setArguments(baseArgs() + args);
+    auto done = std::make_shared<bool>(false);
+    QObject::connect(p, &QProcess::finished, p, [p, cb, done](int code, QProcess::ExitStatus st) {
+        if (*done)
+            return;
+        *done = true;
+        Result r;
+        r.out = p->readAllStandardOutput();
+        r.err = p->readAllStandardError();
+        r.exitCode = st == QProcess::NormalExit ? code : -1;
+        p->deleteLater();
+        cb(r);
+    });
+    QObject::connect(p, &QProcess::errorOccurred, p, [p, cb, done](QProcess::ProcessError e) {
+        if (e != QProcess::FailedToStart || *done)
+            return;
+        *done = true;
+        Result r;
+        r.err = (QStringLiteral("无法启动 git：") + p->errorString()).toUtf8();
+        p->deleteLater();
+        cb(r);
+    });
+    p->start();
+    return p;
+}
+
+void cancel(QPointer<QProcess>& p)
+{
+    if (p) {
+        p->disconnect();
+        if (p->state() == QProcess::NotRunning) {
+            p->deleteLater();
+        } else {
+            // deleting it before the kill lands makes ~QProcess warn and block on it
+            QObject::connect(p, &QProcess::finished, p, &QObject::deleteLater);
+            p->kill();
+        }
+    }
+    p = nullptr;
+}
+
+bool startDetached(const QStringList& args, const QString& workDir)
+{
+    QProcess p;
+    setup(p, workDir);
+    p.setStandardInputFile(QString());
+    p.setArguments(baseArgs() + args);
+    return p.startDetached();
+}
+
+} // namespace Git

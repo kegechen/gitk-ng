@@ -1,0 +1,7 @@
+/build/
+/dist/
+/.vs/
+/.vscode/
+/.omc/
+/CMakeUserPresets.json
+__pycache__/
