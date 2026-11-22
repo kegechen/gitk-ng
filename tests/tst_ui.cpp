@@ -941,6 +941,150 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return !nw; }, 5000));
     }
 
+    // 更新当前分支 (git pull --rebase --autostash): the upstream's new commits come in, the local
+    // commit is rebased on top of them, the uncommitted change survives; the result says what
+    // happened. A rebase conflict stops half-way and offers aborting it, which restores all.
+    // In clones of their own, so the fixture of the other tests stays as it is.
+    void pullBranch()
+    {
+        const QString root = g_tmp->path();
+        const QString remote = root + QStringLiteral("/pull-origin.git");
+        const QString mine = root + QStringLiteral("/pull-mine"), theirs = root + QStringLiteral("/pull-theirs");
+        git(root, {QStringLiteral("clone"), QStringLiteral("-q"), QStringLiteral("--bare"), root + QStringLiteral("/origin.git"), remote});
+        for (const QString& d : {mine, theirs}) {
+            git(root, {QStringLiteral("clone"), QStringLiteral("-q"), QStringLiteral("-c"), QStringLiteral("core.autocrlf=false"),
+                       QStringLiteral("-b"), QStringLiteral("main"), remote, d});
+            git(d, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("tester")});
+            git(d, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("tester@example.com")});
+        }
+        auto write = [](const QString& dir, const QString& file, const QByteArray& text) {
+            QFile f(dir + QLatin1Char('/') + file);
+            if (!f.open(QIODevice::WriteOnly) || f.write(text) != text.size())
+                qWarning("could not write %s", qPrintable(f.fileName()));
+        };
+        auto commit = [&](const QString& dir, const QString& file, const QByteArray& text) {
+            write(dir, file, text);
+            git(dir, {QStringLiteral("add"), file});
+            git(dir, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("add ") + file});
+        };
+        auto changes = [&] {
+            return git(mine, {QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("--untracked-files=no")});
+        };
+        commit(theirs, QStringLiteral("t1.txt"), "t1\n");
+        commit(theirs, QStringLiteral("t2.txt"), "t2\n");
+        git(theirs, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        commit(mine, QStringLiteral("m.txt"), "mine\n");
+        write(mine, QStringLiteral("a.txt"), "changed, not committed\n");
+        QCOMPARE(changes(), QByteArray("M a.txt"));
+
+        LaunchOptions opts;
+        opts.repo = RepoInfo::discover(mine);
+        QVERIFY(opts.repo.valid());
+        std::unique_ptr<MainWindow> pw(new MainWindow(opts));
+        pw->resize(1200, 800);
+        pw->show();
+        QVERIFY(QTest::qWaitForWindowExposed(pw.get()));
+        QVERIFY(QTest::qWaitFor([&] { return pw->m_logDone && pw->m_refsReady && pw->m_statusReady; }, 20000));
+        auto open = [&]() -> BranchPopup* {
+            QTest::mouseClick(pw->m_branchChip, Qt::LeftButton);
+            if (!QTest::qWaitFor([&] { return pw->m_branchPopup && pw->m_branchPopup->isVisible(); }, 10000))
+                return nullptr;
+            return pw->m_branchPopup;
+        };
+        auto close = [&](BranchPopup* p) {
+            if (p->m_prompt->isVisible())
+                QTest::keyClick(p->m_filter, Qt::Key_Escape); // the strip
+            QTest::keyClick(p->m_filter, Qt::Key_Escape);
+            return QTest::qWaitFor([&] { return !pw->m_branchPopup; }, 5000);
+        };
+
+        // from the popup: 2 commits come in, the local one goes on top, a.txt is still changed
+        BranchPopup* p = open();
+        QVERIFY(p);
+        QVERIFY(p->m_pullBtn->isEnabled());
+        QVERIFY2(p->m_pullBtn->toolTip().contains(QStringLiteral("origin/main")), qPrintable(p->m_pullBtn->toolTip()));
+        QVERIFY2(p->m_fetchBtn->toolTip().contains(QStringLiteral("不改动本地分支")), qPrintable(p->m_fetchBtn->toolTip()));
+        shot(p, QStringLiteral("17b_pull_footer"));
+        QTest::mouseClick(p->m_pullBtn, Qt::LeftButton);
+        QVERIFY(QTest::qWaitFor([&] { return promptText(p).contains(QStringLiteral("已更新分支")); }, 30000));
+        QVERIFY2(promptText(p).contains(QStringLiteral("拉取了 2 个新提交")) && promptText(p).contains(QStringLiteral("本地的 1 个提交已变基")),
+                 qPrintable(promptText(p)));
+        QVERIFY(pw->m_remoteOp == RemoteOp::None);
+        QCOMPARE(p->m_pullBtn->text(), QStringLiteral("更新当前分支"));
+        QCOMPARE(git(mine, {QStringLiteral("rev-list"), QStringLiteral("--count"), QStringLiteral("HEAD..origin/main")}), QByteArray("0"));
+        QCOMPARE(git(mine, {QStringLiteral("rev-list"), QStringLiteral("--count"), QStringLiteral("origin/main..HEAD")}), QByteArray("1"));
+        QCOMPARE(changes(), QByteArray("M a.txt"));
+        QVERIFY(git(mine, {QStringLiteral("stash"), QStringLiteral("list")}).isEmpty());
+        shot(p, QStringLiteral("17c_pull_done"));
+        QVERIFY(close(p));
+
+        // from the More menu, nothing new: said in the status bar
+        QAction* pull = pw->findChild<QAction*>(QStringLiteral("pull"));
+        QVERIFY(pull);
+        pull->trigger();
+        auto statusSays = [&](const QString& s) {
+            for (QLabel* l : pw->findChildren<QLabel*>())
+                if (l->text().contains(s) || l->toolTip().contains(s))
+                    return true;
+            return false;
+        };
+        QVERIFY(QTest::qWaitFor([&] { return statusSays(QStringLiteral("已是最新（本地有 1 个提交尚未推送）")); }, 30000));
+
+        // a conflict (both add m.txt): the rebase stops; aborting it puts everything back
+        commit(theirs, QStringLiteral("m.txt"), "theirs\n");
+        git(theirs, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        const QByteArray tip = git(mine, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+        p = open();
+        QVERIFY(p);
+        QTest::mouseClick(p->m_pullBtn, Qt::LeftButton);
+        QVERIFY(QTest::qWaitFor([&] { return promptText(p).contains(QStringLiteral("变基遇到冲突")); }, 30000));
+        QVERIFY2(promptText(p).contains(QStringLiteral("m.txt")), qPrintable(promptText(p)));
+        QCOMPARE(p->m_promptAction->text(), QStringLiteral("中止变基"));
+        QVERIFY(pw->rebaseInProgress());
+        shot(p, QStringLiteral("17d_pull_conflict"));
+        QTest::mouseClick(p->m_promptAction, Qt::LeftButton);
+        QVERIFY(QTest::qWaitFor([&] { return promptText(p).contains(QStringLiteral("已中止变基")); }, 15000));
+        QVERIFY(!pw->rebaseInProgress());
+        QCOMPARE(git(mine, {QStringLiteral("branch"), QStringLiteral("--show-current")}), QByteArray("main"));
+        QCOMPARE(git(mine, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}), tip);
+        QCOMPARE(changes(), QByteArray("M a.txt")); // the autostash is back
+        QVERIFY(close(p));
+
+        // the upstream deleted on the remote: nothing to pull, the button says why
+        git(mine, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("HEAD:refs/heads/gone")});
+        git(mine, {QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("-c"), QStringLiteral("gone"), QStringLiteral("--track"),
+                   QStringLiteral("origin/gone")});
+        git(mine, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("--delete"), QStringLiteral("gone")});
+        p = open();
+        QVERIFY(p);
+        QVERIFY(!p->m_pullBtn->isEnabled());
+        QVERIFY2(p->m_pullBtn->toolTip().contains(QStringLiteral("已在远程删除")), qPrintable(p->m_pullBtn->toolTip()));
+
+        // once the rebase has begun, a pull cannot be cancelled (it would go on without us)
+        auto* fake = new QProcess(pw.get());
+        pw->m_fetchProc = fake;
+        pw->m_remoteOp = RemoteOp::Pull;
+        pw->m_fetchOut = "Created autostash: 1234567\n";
+        pw->cancelRemoteOp();
+        QVERIFY(pw->m_fetchProc == fake);
+        QVERIFY(!pw->m_fetchCancel->isEnabled());
+        QCOMPARE(p->m_pullBtn->text(), QStringLiteral("取消更新"));
+        QVERIFY(!p->m_pullBtn->isEnabled());
+        pw->m_fetchOut = "Receiving objects:  50% (1/2)\r"; // still fetching: it can
+        pw->updateRemoteStatus();
+        QVERIFY(pw->m_fetchCancel->isEnabled());
+        QVERIFY(p->m_pullBtn->isEnabled());
+        pw->cancelRemoteOp();
+        QVERIFY(!pw->m_fetchProc);
+        QVERIFY(pw->m_remoteOp == RemoteOp::None);
+        QVERIFY(!p->m_pullBtn->isEnabled()); // the upstream is still gone
+        // the More menu checks it, too (reported in the open popup)
+        pull->trigger();
+        QVERIFY(QTest::qWaitFor([&] { return promptText(p).contains(QStringLiteral("已在远程删除")); }, 15000));
+        QVERIFY(pw->m_remoteOp == RemoteOp::None);
+        QVERIFY(close(p));
+    }
+
     // Lists that can grow long are searchable pickers that stay inside the screen: many work
     // trees with long names, the refs of a commit with many of them; long messages are shortened
     // (status bar, message boxes); --first-parent moved from the top bar into the scope menu.

@@ -49,10 +49,13 @@ struct WorktreeEntry {
 QString worktreeName(const WorktreeEntry& w); // its folder name
 QString worktreeInfo(const WorktreeEntry& w); // branch (or detached HEAD / bare), locked, gone
 
+// The network operation running in the background; one at a time.
+enum class RemoteOp { None, Fetch, Pull };
+
 // Branch switcher: filter box (fuzzy, fzf-like), a scrollable list of local branches, the
 // work trees (when there are linked ones) and remote branches, and a footer with "new
-// branch" / "fetch". Keyboard: type to filter, Up/Down, Enter switches (or opens a work tree),
-// Ctrl+Enter previews the history of the selected branch without switching, Delete deletes the
+// branch" / "update the current branch" (pull) / "fetch". Keyboard: type to filter, Up/Down,
+// Enter switches (or opens a work tree), Ctrl+Enter previews the history of the selected branch without switching, Delete deletes the
 // selected local branch, Esc clears the filter or closes.
 // Row buttons on the hovered row: preview (eye) and delete (trash; local branches other than
 // the current one or one checked out elsewhere); the context menu has the same. Confirmations
@@ -68,7 +71,12 @@ public:
     // Keeps the filter text; `detached` is shown as the checked row when HEAD is detached.
     void setBranches(const QVector<BranchEntry>& locals, const QVector<BranchEntry>& remotes, const QString& detached,
                      const QVector<WorktreeEntry>& worktrees = {});
-    void setFetchState(bool busy, const QString& text, const QString& tip = QString());
+    // The footer while `busy` runs: its button turns into a cancel button (disabled when not
+    // `cancellable`), the other one is disabled. `text` / `tip`: the progress (or the last
+    // fetch) at the right.
+    void setRemoteState(RemoteOp busy, const QString& text, const QString& tip = QString(), bool cancellable = true);
+    // Whether "更新当前分支" can run (not on a detached HEAD, nor with the upstream deleted), and its tooltip.
+    void setPullTarget(bool enabled, const QString& tip);
     void showBelow(QWidget* anchor);
 
     // Message strip above the footer (`text` is rich text: escape names). With `action` set it
@@ -88,6 +96,7 @@ signals:
     void worktreeChosen(const QString& path);    // open that work tree
     void newBranchRequested();
     void fetchClicked(); // start, or cancel while busy
+    void pullClicked();  // start, or cancel while busy
     void deleteRequested(const BranchEntry& b); // a deletable local branch; the receiver confirms
 
 protected:
@@ -111,15 +120,20 @@ private:
     // The row button under a viewport point (buttons only show on the selected row).
     RowButton buttonAt(const QPoint& viewportPos, QModelIndex* index = nullptr) const;
     void fitToScreen();
+    void updateRemoteButtons();
 
     QLineEdit* m_filter = nullptr;
     QListView* m_list = nullptr;
     BranchListModel* m_model = nullptr;
     BranchRowDelegate* m_delegate = nullptr;
     QToolButton* m_newBtn = nullptr;
+    QToolButton* m_pullBtn = nullptr;
     QToolButton* m_fetchBtn = nullptr;
     QToolButton* m_treesBtn = nullptr; // "工作树 · N": jumps to the work tree group
     QLabel* m_fetchLabel = nullptr;
+    RemoteOp m_busy = RemoteOp::None;
+    bool m_cancellable = true;
+    bool m_canPull = false;
     QFrame* m_prompt = nullptr;
     QLabel* m_promptText = nullptr;
     QToolButton* m_promptAction = nullptr;

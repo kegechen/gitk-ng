@@ -216,13 +216,32 @@ private:
     // Switches to local `branch`; with `track` set, creates it tracking that remote branch first.
     // `ffTo`: fast-forward to this ref after switching. Offers to stash conflicting local changes.
     void switchBranch(const QString& branch, const QString& track, const QString& ffTo);
-    // ---- fetch: background, cancellable, progress in the status bar (and the branch popup)
+    // ---- fetch / pull: one network operation at a time, in the background; cancellable,
+    // progress in the status bar (and the branch popup)
     void startFetch();
-    void cancelFetch();
-    void onFetchOutput();
-    void finishFetch(QProcess* p, bool ok, const QString& startError);
-    void updateFetchStatus();
+    // 更新当前分支: `git pull --rebase --autostash` from its upstream (without one: from the
+    // branch of the same name on origin). The result names the commits that came in; a rebase
+    // that stops on a conflict is offered to be aborted.
+    void startPull();
+    void startRemoteProc(RemoteOp op, const QStringList& args);
+    // The pull got past its fetch: the rebase (or fast-forward) has begun. It cannot be
+    // cancelled then — killing git pull would not stop its child processes (Windows), and a
+    // rebase cut short leaves the repository half-way, the changes parked in the autostash.
+    bool pullIntegrating() const;
+    void cancelRemoteOp(); // refused while pullIntegrating()
+    void onRemoteOutput();
+    void onRemoteFinished(QProcess* p, bool ok, const QString& startError);
+    void finishFetch(bool ok, double secs, const QString& err);
+    void finishPull(bool ok, double secs, const QString& err);
+    void reportPull(const QString& text, bool problem, const QString& details = {});
+    void updateRemoteStatus();
     QString lastFetchText() const;
+    // A rebase stopped half-way in this work tree (`git am` not counted).
+    bool rebaseInProgress() const;
+    // Explains the stopped rebase (`text`: plain text; `details`: what git said) and offers
+    // `git rebase --abort`.
+    void offerRebaseAbort(const QString& text, const QString& details);
+    void abortRebase();
     void createTag(const QByteArray& hash);
     void flashStatus(const QString& msg);
     void copyText(const QString& text, const QString& what);
@@ -286,12 +305,15 @@ private:
     QString m_baseStatus;
     QTimer m_flashTimer;
 
-    // fetch
+    // fetch / pull (the process of either)
     QPointer<QProcess> m_fetchProc;
+    RemoteOp m_remoteOp = RemoteOp::None;
+    QString m_pullBranch;    // the branch being updated
+    QByteArray m_pullBefore; // its tip before
     QElapsedTimer m_fetchClock;
     QTimer m_fetchTick;
     QString m_fetchPhase;
-    QByteArray m_fetchErr;
+    QByteArray m_fetchOut; // stdout and stderr
     QLabel* m_fetchLabel = nullptr;
     QToolButton* m_fetchCancel = nullptr;
 

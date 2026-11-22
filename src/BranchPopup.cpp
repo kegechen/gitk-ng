@@ -387,13 +387,17 @@ BranchPopup::BranchPopup(QWidget* parent) : QFrame(parent, Qt::Popup)
     m_newBtn = new QToolButton(this);
     m_newBtn->setText(QStringLiteral("新建分支…"));
     m_newBtn->setToolTip(QStringLiteral("基于当前 HEAD 新建分支并检出"));
+    m_pullBtn = new QToolButton(this);
+    m_pullBtn->setText(QStringLiteral("更新当前分支"));
+    m_pullBtn->setEnabled(false); // until the branches are known
     m_fetchBtn = new QToolButton(this);
     m_fetchBtn->setText(QStringLiteral("获取远程更新"));
-    m_fetchBtn->setToolTip(QStringLiteral("git fetch --all --prune\n在后台运行，不影响继续浏览；可随时取消"));
+    m_fetchBtn->setToolTip(QStringLiteral("git fetch --all --prune\n只更新远程跟踪分支（origin/…），不改动本地分支；"
+                                          "要把当前分支更新到最新，用“更新当前分支”\n在后台运行，不影响继续浏览；可随时取消"));
     m_treesBtn = new QToolButton(this);
     m_treesBtn->setToolTip(QStringLiteral("本仓库的工作树（git worktree）：跳到列表里的工作树分组"));
     m_treesBtn->hide(); // only with linked work trees
-    for (QToolButton* b : {m_newBtn, m_fetchBtn, m_treesBtn}) {
+    for (QToolButton* b : {m_newBtn, m_pullBtn, m_fetchBtn, m_treesBtn}) {
         b->setAutoRaise(true);
         b->setFocusPolicy(Qt::NoFocus);
         foot->addWidget(b);
@@ -424,6 +428,7 @@ BranchPopup::BranchPopup(QWidget* parent) : QFrame(parent, Qt::Popup)
         close(); // deleted later: emitting afterwards is safe
         emit newBranchRequested();
     });
+    connect(m_pullBtn, &QToolButton::clicked, this, &BranchPopup::pullClicked);
     connect(m_fetchBtn, &QToolButton::clicked, this, &BranchPopup::fetchClicked);
     connect(m_treesBtn, &QToolButton::clicked, this, &BranchPopup::showWorktrees);
 }
@@ -463,11 +468,28 @@ void BranchPopup::setBranches(const QVector<BranchEntry>& locals, const QVector<
     refilter();
 }
 
-void BranchPopup::setFetchState(bool busy, const QString& text, const QString& tip)
+void BranchPopup::setRemoteState(RemoteOp busy, const QString& text, const QString& tip, bool cancellable)
 {
-    m_fetchBtn->setText(busy ? QStringLiteral("取消获取") : QStringLiteral("获取远程更新"));
+    m_busy = busy;
+    m_cancellable = cancellable;
+    updateRemoteButtons();
     m_fetchLabel->setText(text);
     m_fetchLabel->setToolTip(tip);
+}
+
+void BranchPopup::setPullTarget(bool enabled, const QString& tip)
+{
+    m_canPull = enabled;
+    m_pullBtn->setToolTip(tip);
+    updateRemoteButtons();
+}
+
+void BranchPopup::updateRemoteButtons()
+{
+    m_fetchBtn->setText(m_busy == RemoteOp::Fetch ? QStringLiteral("取消获取") : QStringLiteral("获取远程更新"));
+    m_pullBtn->setText(m_busy == RemoteOp::Pull ? QStringLiteral("取消更新") : QStringLiteral("更新当前分支"));
+    m_fetchBtn->setEnabled(m_busy == RemoteOp::None || (m_busy == RemoteOp::Fetch && m_cancellable));
+    m_pullBtn->setEnabled(m_busy == RemoteOp::Pull ? m_cancellable : m_busy == RemoteOp::None && m_canPull);
 }
 
 bool BranchPopup::selectable(int row) const
@@ -947,7 +969,12 @@ void BranchPopup::showBelow(QWidget* anchor)
         widest = std::max(widest, 28 + fb.horizontalAdvance(worktreeName(wt)) + 10 + pathW + 16 +
                                       fm.horizontalAdvance(worktreeInfo(wt)) + 10);
     }
-    const int w = std::clamp(widest + 12 /*list margins*/ + 12 /*scroll bar*/ + 4, 400, std::min(760, avail.width() - 16));
+    // the footer: its buttons, with room beside them for "上次获取：12 分钟前"
+    int footW = fm.horizontalAdvance(QStringLiteral("上次获取：59 分钟前")) + 4 + 12 /*margins*/;
+    for (QToolButton* b : {m_newBtn, m_pullBtn, m_fetchBtn, m_treesBtn})
+        if (!b->isHidden())
+            footW += b->sizeHint().width() + 2;
+    const int w = std::clamp(std::max(widest + 12 /*list margins*/ + 12 /*scroll bar*/ + 4, footW), 400, std::min(760, avail.width() - 16));
 
     // at most ~16 rows; the list scrolls beyond that, and never runs past the screen bottom
     int contentH = 0;

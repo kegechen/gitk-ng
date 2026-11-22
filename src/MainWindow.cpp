@@ -639,7 +639,7 @@ MainWindow::MainWindow(const LaunchOptions& opts) : m_opts(opts), m_dir(opts.rep
     m_flashTimer.setInterval(3500);
     connect(&m_flashTimer, &QTimer::timeout, this, [this] { m_status->setFullText(m_baseStatus); });
     m_fetchTick.setInterval(1000);
-    connect(&m_fetchTick, &QTimer::timeout, this, &MainWindow::updateFetchStatus);
+    connect(&m_fetchTick, &QTimer::timeout, this, &MainWindow::updateRemoteStatus);
 
     connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
         if (m_themeMode == ThemeMode::System)
@@ -765,7 +765,7 @@ void MainWindow::buildUi()
     m_fetchCancel = textButton(this, QStringLiteral("取消"), QStringLiteral("停止 git fetch"));
     m_fetchCancel->setObjectName(QStringLiteral("statusLink"));
     m_fetchCancel->hide();
-    connect(m_fetchCancel, &QToolButton::clicked, this, &MainWindow::cancelFetch);
+    connect(m_fetchCancel, &QToolButton::clicked, this, &MainWindow::cancelRemoteOp);
     statusBar()->setSizeGripEnabled(false);
     statusBar()->addWidget(m_status, 1);
     statusBar()->addPermanentWidget(m_fetchLabel);
@@ -1033,6 +1033,8 @@ QMenu* MainWindow::buildMoreMenu()
     m->addAction(QStringLiteral("字体…"), this, &MainWindow::showFontDialog)->setObjectName(QStringLiteral("fonts"));
     m->addSeparator();
 
+    m->addAction(QStringLiteral("更新当前分支（git pull --rebase --autostash）"), this, &MainWindow::startPull)
+        ->setObjectName(QStringLiteral("pull"));
     m->addAction(QStringLiteral("获取远程更新（git fetch --all --prune）"), this, &MainWindow::startFetch);
     m->addSeparator();
     m->addAction(QStringLiteral("打开其他仓库…"), this, &MainWindow::openOtherRepo)->setShortcut(QKeySequence::Open);
@@ -3030,6 +3032,30 @@ void MainWindow::queryBranches(bool open)
         });
 }
 
+namespace {
+
+// %(upstream:track,nobracket) of for-each-ref, in the untranslated plumbing form:
+// "ahead 1, behind 2" / "gone".
+struct TrackInfo {
+    bool gone = false;
+    int ahead = 0, behind = 0;
+};
+
+TrackInfo parseTrack(const QByteArray& field)
+{
+    static const QRegularExpression reAhead(QStringLiteral("ahead (\\d+)")), reBehind(QStringLiteral("behind (\\d+)"));
+    const QString track = QString::fromUtf8(field.trimmed());
+    TrackInfo t;
+    t.gone = track == QLatin1String("gone");
+    if (const auto m = reAhead.match(track); m.hasMatch())
+        t.ahead = m.captured(1).toInt();
+    if (const auto m = reBehind.match(track); m.hasMatch())
+        t.behind = m.captured(1).toInt();
+    return t;
+}
+
+} // namespace
+
 void MainWindow::fillBranchPopup(bool open, const Git::Result& r, const QVector<WorktreeEntry>& worktrees)
 {
     if (!r.ok()) {
@@ -3040,8 +3066,6 @@ void MainWindow::fillBranchPopup(bool open, const Git::Result& r, const QVector<
     if (open == !m_branchPopup.isNull())
         return; // already open / closed meanwhile
 
-    // for-each-ref prints the untranslated plumbing form: "ahead 1, behind 2" / "gone"
-    static const QRegularExpression reAhead(QStringLiteral("ahead (\\d+)")), reBehind(QStringLiteral("behind (\\d+)"));
     QVector<BranchEntry> locals, remotes;
     for (const QByteArray& line : r.out.split('\n')) {
         const QList<QByteArray> f = line.split('\t');
@@ -3059,12 +3083,10 @@ void MainWindow::fillBranchPopup(bool open, const Git::Result& r, const QVector<
             if (!b.current && f.size() > 6)
                 b.otherWorktree = QString::fromUtf8(f[6].trimmed());
             b.upstream = QString::fromUtf8(f[2]);
-            const QString track = QString::fromUtf8(f[3]);
-            b.gone = track == QLatin1String("gone");
-            if (const auto m = reAhead.match(track); m.hasMatch())
-                b.ahead = m.captured(1).toInt();
-            if (const auto m = reBehind.match(track); m.hasMatch())
-                b.behind = m.captured(1).toInt();
+            const TrackInfo t = parseTrack(f[3]);
+            b.gone = t.gone;
+            b.ahead = t.ahead;
+            b.behind = t.behind;
             locals << b;
         } else if (ref.startsWith(QLatin1String("refs/remotes/"))) {
             b.name = ref.mid(13);
@@ -3141,10 +3163,16 @@ void MainWindow::fillBranchPopup(bool open, const Git::Result& r, const QVector<
                 createBranch(m_headHash, true);
         });
         connect(m_branchPopup, &BranchPopup::fetchClicked, this, [this] {
-            if (m_fetchProc)
-                cancelFetch();
+            if (m_remoteOp == RemoteOp::Fetch)
+                cancelRemoteOp();
             else
                 startFetch();
+        });
+        connect(m_branchPopup, &BranchPopup::pullClicked, this, [this] {
+            if (m_remoteOp == RemoteOp::Pull)
+                cancelRemoteOp();
+            else
+                startPull();
         });
         connect(m_branchPopup, &BranchPopup::deleteRequested, this, &MainWindow::confirmBranchDelete);
         connect(m_branchPopup, &BranchPopup::previewRequested, this, &MainWindow::previewBranch);
@@ -3153,7 +3181,24 @@ void MainWindow::fillBranchPopup(bool open, const Git::Result& r, const QVector<
     m_branchPopup->setBranches(locals, remotes,
                                m_detached ? QStringLiteral("分离 HEAD @ %1").arg(QString::fromLatin1(m_headHash.left(8))) : QString(),
                                worktrees);
-    updateFetchStatus();
+    const BranchEntry* cur = nullptr;
+    for (const BranchEntry& b : locals)
+        if (b.current)
+            cur = &b;
+    if (!cur) {
+        m_branchPopup->setPullTarget(false, QStringLiteral("分离 HEAD：没有可更新的分支"));
+    } else if (cur->gone) { // git pull would fail: "no such ref was fetched"
+        m_branchPopup->setPullTarget(false, QStringLiteral("%1 跟踪的 %2 已在远程删除，没有可拉取的提交").arg(cur->name, cur->upstream));
+    } else {
+        QString tip = cur->upstream.isEmpty()
+                          ? QStringLiteral("git pull --rebase --autostash origin %1\n%1 没有跟踪远程分支：从 origin 上的同名分支拉取新提交").arg(cur->name)
+                          : QStringLiteral("git pull --rebase --autostash\n把 %1 的新提交拉取到 %2").arg(cur->upstream, cur->name);
+        tip += QStringLiteral("；本地未推送的提交变基到最新提交之后\n未提交的修改先自动贮藏，完成后恢复");
+        if (cur->behind > 0)
+            tip += QStringLiteral("\n上次获取时落后 %1 个提交").arg(cur->behind);
+        m_branchPopup->setPullTarget(true, tip);
+    }
+    updateRemoteStatus();
     if (open)
         m_branchPopup->showBelow(m_branchChip);
 }
@@ -3501,7 +3546,7 @@ void MainWindow::updatePreviewBar()
 
 namespace {
 
-// One line of `git fetch --progress` output, for the status bar.
+// One line of `git fetch --progress` / `git pull --progress` output, for the status bar.
 QString describeFetchProgress(const QString& line)
 {
     if (line.startsWith(QLatin1String("Fetching ")))
@@ -3528,7 +3573,108 @@ QString describeFetchProgress(const QString& line)
     }
     if (line.startsWith(QLatin1String("From ")))
         return QStringLiteral("更新引用：%1").arg(line.mid(5));
+    // the rest of `git pull --rebase --autostash`
+    static const QRegularExpression reRebase(QStringLiteral("^Rebasing \\((\\d+)/(\\d+)\\)"));
+    if (const auto m = reRebase.match(line); m.hasMatch())
+        return QStringLiteral("变基 %1/%2").arg(m.captured(1), m.captured(2));
+    if (line.startsWith(QLatin1String("Created autostash")))
+        return QStringLiteral("已自动贮藏未提交的修改");
+    if (line.startsWith(QLatin1String("Applied autostash")))
+        return QStringLiteral("已恢复贮藏的修改");
+    if (line.startsWith(QLatin1String("Updating ")) || line == QLatin1String("Fast-forward"))
+        return QStringLiteral("快进");
+    if (line.startsWith(QLatin1String("Successfully rebased")))
+        return QStringLiteral("变基完成");
     return line.left(80);
+}
+
+// The branch checked out in this work tree, as it is now (the last `git status` may be older).
+struct HeadBranch {
+    QString error;    // reading it failed (HEAD unreadable, no commit yet)
+    QString name;     // empty: detached HEAD
+    QString upstream; // "origin/main"; empty: none
+    QByteArray tip;
+    bool gone = false; // the upstream was deleted on the remote, as of the last fetch
+    int behind = 0;    // behind the upstream, as of the last fetch
+};
+
+void queryHeadBranch(const QString& dir, QObject* context, std::function<void(const HeadBranch&)> fn)
+{
+    // --points-at: only the branches at HEAD get their ahead / behind counted
+    Git::runAsync({QStringLiteral("for-each-ref"), QStringLiteral("--points-at=HEAD"),
+                   QStringLiteral("--format=%(HEAD)%09%(refname)%09%(upstream:short)%09%(objectname)%09%(upstream:track,nobracket)"),
+                   QStringLiteral("refs/heads")},
+                  dir, context, [fn](const Git::Result& r) {
+                      HeadBranch h;
+                      if (!r.ok()) {
+                          h.error = r.errorText();
+                          if (h.error.isEmpty())
+                              h.error = QStringLiteral("git for-each-ref 退出码 %1").arg(r.exitCode);
+                          fn(h);
+                          return;
+                      }
+                      for (const QByteArray& line : r.out.split('\n')) {
+                          const QList<QByteArray> f = line.split('\t');
+                          if (f.size() < 5 || f[0] != "*" || !f[1].startsWith("refs/heads/"))
+                              continue;
+                          h.name = QString::fromUtf8(f[1].mid(11));
+                          h.upstream = QString::fromUtf8(f[2]);
+                          h.tip = f[3];
+                          const TrackInfo t = parseTrack(f[4]);
+                          h.gone = t.gone;
+                          h.behind = t.behind;
+                          break;
+                      }
+                      fn(h);
+                  });
+}
+
+// The commit `git pull` rebased onto: the first line of FETCH_HEAD not marked not-for-merge.
+// Empty when it cannot be read.
+QByteArray readFetchHead(const QString& gitDir)
+{
+    QFile f(gitDir + QStringLiteral("/FETCH_HEAD"));
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    for (const QByteArray& line : f.readAll().split('\n')) {
+        const QList<QByteArray> c = line.split('\t');
+        if (c.size() >= 2 && c[0].size() >= 40 && c[1].isEmpty())
+            return c[0];
+    }
+    return {};
+}
+
+// What git said about a stopped rebase ("CONFLICT (add/add): …", "error: could not apply …"),
+// without the progress and the hints.
+QString rebaseMessages(const QByteArray& out)
+{
+    static const QRegularExpression eol(QStringLiteral("[\r\n]+"));
+    QStringList keep;
+    for (const QString& l : QString::fromUtf8(out).split(eol, Qt::SkipEmptyParts))
+        if (l.startsWith(QLatin1String("CONFLICT")) || l.startsWith(QLatin1String("error:")))
+            keep << l.trimmed();
+    return keep.join(QLatin1Char('\n'));
+}
+
+// The first lines of git's output under a message in the popup's strip.
+QString detailHtml(const QString& details, int lines)
+{
+    const QStringList l = details.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    return l.isEmpty() ? QString() : QStringLiteral("<br>") + htmlLines(l.mid(0, lines).join(QLatin1Char('\n')));
+}
+
+// "a.txt、b.txt、c.txt 等 7 个文件"
+QString someFiles(const QStringList& files)
+{
+    QString s = files.mid(0, 3).join(QStringLiteral("、"));
+    if (files.size() > 3)
+        s += QStringLiteral(" 等 %1 个文件").arg(files.size());
+    return s;
+}
+
+QStringList splitLines(const QByteArray& out)
+{
+    return QString::fromUtf8(out).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
 }
 
 } // namespace
@@ -3546,91 +3692,151 @@ QString MainWindow::lastFetchText() const
 
 void MainWindow::startFetch()
 {
-    if (m_fetchProc)
+    if (m_fetchProc) {
+        if (m_remoteOp == RemoteOp::Pull)
+            flashStatus(QStringLiteral("正在更新当前分支，完成后再获取远程更新"));
         return;
+    }
+    startRemoteProc(RemoteOp::Fetch, {QStringLiteral("fetch"), QStringLiteral("--all"), QStringLiteral("--prune"), QStringLiteral("--progress")});
+}
+
+void MainWindow::startPull()
+{
+    if (m_fetchProc) {
+        if (m_remoteOp == RemoteOp::Fetch)
+            flashStatus(QStringLiteral("正在获取远程更新，完成后再更新当前分支"));
+        return;
+    }
+    if (rebaseInProgress()) {
+        offerRebaseAbort(QStringLiteral("仓库正停在一次变基的中途，先继续完成或中止它，才能更新分支。"), QString());
+        return;
+    }
+    queryHeadBranch(m_dir, this, [this](const HeadBranch& h) {
+        if (m_fetchProc)
+            return; // started meanwhile (a double click)
+        if (!h.error.isEmpty()) {
+            reportPull(QStringLiteral("读取当前分支失败。"), true, h.error);
+            return;
+        }
+        if (h.name.isEmpty()) {
+            reportPull(QStringLiteral("当前是分离 HEAD，没有可更新的分支。"), true);
+            return;
+        }
+        if (h.gone) { // git pull: "no such ref was fetched"
+            reportPull(QStringLiteral("分支 “%1” 跟踪的 %2 已在远程删除，没有可拉取的提交（如果远程又重建了它，先获取远程更新）。")
+                           .arg(h.name, h.upstream),
+                       true);
+            return;
+        }
+        m_pullBranch = h.name;
+        m_pullBefore = h.tip;
+        QStringList args{QStringLiteral("pull"), QStringLiteral("--rebase"), QStringLiteral("--autostash"), QStringLiteral("--progress")};
+        if (h.upstream.isEmpty()) // nothing tracked: the branch of the same name on origin
+            args << QStringLiteral("origin") << h.name;
+        startRemoteProc(RemoteOp::Pull, args);
+    });
+}
+
+void MainWindow::startRemoteProc(RemoteOp op, const QStringList& args)
+{
     // Not Git::runAsync: progress is read while it runs, and it can be cancelled. No busy cursor
     // either — the UI stays fully usable during a slow fetch.
     auto* p = new QProcess(this);
     Git::setup(*p, m_dir); // GIT_TERMINAL_PROMPT=0: a missing credential fails instead of hanging
-    p->setStandardOutputFile(QProcess::nullDevice());
-    p->setArguments(Git::baseArgs() + QStringList{QStringLiteral("fetch"), QStringLiteral("--all"), QStringLiteral("--prune"),
-                                                  QStringLiteral("--progress")});
+    p->setProcessChannelMode(QProcess::MergedChannels); // pull reports on stdout, too
+    p->setArguments(Git::baseArgs() + args);
     m_fetchProc = p;
-    m_fetchErr.clear();
+    m_remoteOp = op;
+    m_fetchOut.clear();
     m_fetchPhase = QStringLiteral("正在连接…");
     m_fetchClock.start();
     m_fetchTick.start();
-    connect(p, &QProcess::readyReadStandardError, this, &MainWindow::onFetchOutput);
+    connect(p, &QProcess::readyReadStandardOutput, this, &MainWindow::onRemoteOutput);
     connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus st) {
-        finishFetch(p, st == QProcess::NormalExit && code == 0, QString());
+        onRemoteFinished(p, st == QProcess::NormalExit && code == 0, QString());
     });
     connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart)
-            finishFetch(p, false, QStringLiteral("无法启动 git：") + p->errorString());
+            onRemoteFinished(p, false, QStringLiteral("无法启动 git：") + p->errorString());
     });
     p->start();
-    updateFetchStatus();
+    updateRemoteStatus();
 }
 
-void MainWindow::cancelFetch()
+bool MainWindow::pullIntegrating() const
+{
+    if (m_remoteOp != RemoteOp::Pull || !m_fetchProc)
+        return false;
+    for (const char* s : {"Created autostash", "Rebasing (", "Successfully rebased", "Fast-forward", "CONFLICT ("})
+        if (m_fetchOut.contains(s))
+            return true;
+    return rebaseInProgress() || QFileInfo::exists(m_opts.repo.gitDir + QStringLiteral("/MERGE_AUTOSTASH"));
+}
+
+void MainWindow::cancelRemoteOp()
 {
     QProcess* p = m_fetchProc;
     if (!p)
         return;
+    if (pullIntegrating()) {
+        flashStatus(QStringLiteral("分支 %1 已开始变基，不能中途取消，请等它完成").arg(m_pullBranch));
+        updateRemoteStatus();
+        return;
+    }
+    const RemoteOp op = m_remoteOp;
     m_fetchProc = nullptr;
+    m_remoteOp = RemoteOp::None;
     p->disconnect();
     p->kill();
     p->deleteLater();
     m_fetchTick.stop();
-    updateFetchStatus();
-    flashStatus(QStringLiteral("已取消获取远程更新"));
-    scheduleCheck(0); // some remotes may already be updated
+    updateRemoteStatus();
+    flashStatus(op == RemoteOp::Pull ? QStringLiteral("已取消更新分支 %1").arg(m_pullBranch) : QStringLiteral("已取消获取远程更新"));
+    scheduleCheck(0); // some refs may already be updated
 }
 
-void MainWindow::onFetchOutput()
+void MainWindow::onRemoteOutput()
 {
     if (!m_fetchProc)
         return;
-    m_fetchErr += m_fetchProc->readAllStandardError();
-    if (m_fetchErr.size() > 256 * 1024)
-        m_fetchErr = m_fetchErr.right(64 * 1024);
+    m_fetchOut += m_fetchProc->readAllStandardOutput();
+    if (m_fetchOut.size() > 256 * 1024)
+        m_fetchOut = m_fetchOut.right(64 * 1024);
     // progress updates end with '\r', messages with '\n': show the latest complete one
     auto isEol = [](char c) { return c == '\r' || c == '\n'; };
-    qsizetype e = std::max(m_fetchErr.lastIndexOf('\r'), m_fetchErr.lastIndexOf('\n'));
-    while (e > 0 && isEol(m_fetchErr[e - 1]))
+    qsizetype e = std::max(m_fetchOut.lastIndexOf('\r'), m_fetchOut.lastIndexOf('\n'));
+    while (e > 0 && isEol(m_fetchOut[e - 1]))
         --e;
     if (e <= 0)
         return;
     qsizetype s = e;
-    while (s > 0 && !isEol(m_fetchErr[s - 1]))
+    while (s > 0 && !isEol(m_fetchOut[s - 1]))
         --s;
-    const QString line = QString::fromUtf8(m_fetchErr.mid(s, e - s)).trimmed();
+    const QString line = QString::fromUtf8(m_fetchOut.mid(s, e - s)).trimmed();
     if (!line.isEmpty()) {
         m_fetchPhase = describeFetchProgress(line);
-        updateFetchStatus();
+        updateRemoteStatus();
     }
 }
 
-void MainWindow::finishFetch(QProcess* p, bool ok, const QString& startError)
+void MainWindow::onRemoteFinished(QProcess* p, bool ok, const QString& startError)
 {
     if (p != m_fetchProc) // cancelled
         return;
-    m_fetchErr += p->readAllStandardError();
+    m_fetchOut += p->readAllStandardOutput();
+    const RemoteOp op = m_remoteOp;
     m_fetchProc = nullptr;
+    m_remoteOp = RemoteOp::None;
     p->deleteLater();
     m_fetchTick.stop();
     const double secs = m_fetchClock.elapsed() / 1000.0;
-    scheduleCheck(0); // remote-tracking refs moved: refresh the graph
-    updateFetchStatus();
-    if (ok) {
-        flashStatus(QStringLiteral("已获取远程更新（用时 %1 秒）").arg(secs, 0, 'f', 1));
-        queryBranches(false); // refresh an open branch popup
-        return;
-    }
+    scheduleCheck(0); // refs moved: refresh the graph
+    updateRemoteStatus();
+    const QString cmd = op == RemoteOp::Pull ? QStringLiteral("git pull") : QStringLiteral("git fetch");
     QString err = startError;
-    if (err.isEmpty()) {
+    if (!ok && err.isEmpty()) {
         static const QRegularExpression eol(QStringLiteral("[\r\n]+"));
-        const QStringList lines = QString::fromUtf8(m_fetchErr).split(eol, Qt::SkipEmptyParts);
+        const QStringList lines = QString::fromUtf8(m_fetchOut).split(eol, Qt::SkipEmptyParts);
         QStringList keep;
         for (const QString& l : lines)
             if (l.contains(QLatin1String("fatal:")) || l.contains(QLatin1String("error:")) || l.contains(QStringLiteral("致命错误")))
@@ -3639,14 +3845,39 @@ void MainWindow::finishFetch(QProcess* p, bool ok, const QString& startError)
             keep = lines.mid(std::max<qsizetype>(0, lines.size() - 6));
         err = keep.join(QLatin1Char('\n'));
         if (err.isEmpty())
-            err = QStringLiteral("git fetch 退出码 %1").arg(p->exitCode());
+            err = QStringLiteral("%1 退出码 %2").arg(cmd).arg(p->exitCode());
         if (err.contains(QLatin1String("terminal prompts disabled")) || err.contains(QLatin1String("could not read Username")) ||
             err.contains(QLatin1String("Authentication failed")) || err.contains(QLatin1String("Permission denied")))
-            err += QStringLiteral("\n\n远程需要身份验证：请先在终端里执行一次 git fetch 完成登录（或配置 Git Credential Manager / SSH 密钥），之后这里就能直接获取。");
+            err += QStringLiteral("\n\n远程需要身份验证：请先在终端里执行一次 %1 完成登录（或配置 Git Credential Manager / SSH 密钥），之后这里就能直接执行。").arg(cmd);
+    }
+    if (op == RemoteOp::Pull)
+        finishPull(ok, secs, err);
+    else
+        finishFetch(ok, secs, err);
+}
+
+void MainWindow::finishFetch(bool ok, double secs, const QString& err)
+{
+    if (ok) {
+        const QString done = QStringLiteral("已获取远程更新（用时 %1 秒）").arg(secs, 0, 'f', 1);
+        flashStatus(done);
+        queryBranches(false); // refresh an open branch popup
+        // fetching moved origin/… only: say so when the current branch is behind now
+        queryHeadBranch(m_dir, this, [this, done](const HeadBranch& h) {
+            if (h.behind <= 0 || h.upstream.isEmpty() || m_fetchProc)
+                return;
+            const QString behind = QStringLiteral("当前分支 %1 落后 %2 %3 个提交").arg(h.name, h.upstream).arg(h.behind);
+            flashStatus(done + QStringLiteral(" · ") + behind + QStringLiteral("，可用“更新当前分支”拉取"));
+            if (m_branchPopup) // no action: Enter, typed meanwhile, must not start a pull
+                m_branchPopup->showPrompt(QStringLiteral("已获取远程更新。当前分支 %1 落后 %2 %3 个提交，点“更新当前分支”把它更新到最新。")
+                                              .arg(boldName(h.name), h.upstream.toHtmlEscaped())
+                                              .arg(h.behind));
+        });
+        return;
     }
     flashStatus(QStringLiteral("获取远程更新失败"));
     if (m_branchPopup) { // a dialog would close the popup: report it in place
-        m_branchPopup->setFetchState(false, QStringLiteral("获取失败（悬停查看原因）"), err);
+        m_branchPopup->setRemoteState(RemoteOp::None, QStringLiteral("获取失败（悬停查看原因）"), err);
         return;
     }
     QMessageBox box(QMessageBox::Warning, QStringLiteral("获取远程更新失败"), QStringLiteral("git fetch --all --prune 失败"), QMessageBox::Ok, this);
@@ -3655,17 +3886,158 @@ void MainWindow::finishFetch(QProcess* p, bool ok, const QString& startError)
     box.exec();
 }
 
-void MainWindow::updateFetchStatus()
+void MainWindow::finishPull(bool ok, double secs, const QString& err)
+{
+    const QString branch = m_pullBranch;
+    if (!ok) {
+        if (rebaseInProgress()) { // stopped on a conflict: name the files
+            flashStatus(QStringLiteral("更新分支 %1 时变基遇到冲突").arg(branch));
+            QString why = rebaseMessages(m_fetchOut);
+            if (why.isEmpty())
+                why = err;
+            Git::runAsync({QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--diff-filter=U")}, m_dir, this,
+                          [this, branch, why](const Git::Result& r) {
+                              const QStringList files = splitLines(r.out);
+                              offerRebaseAbort(QStringLiteral("更新分支 “%1” 时，变基遇到冲突%2，仓库停在了变基的中途。")
+                                                   .arg(branch, files.isEmpty() ? QString() : QStringLiteral("（%1）").arg(someFiles(files))),
+                                               why);
+                          });
+            return;
+        }
+        reportPull(QStringLiteral("更新分支 “%1” 失败。").arg(branch), true, err);
+        return;
+    }
+    queryBranches(false); // refresh an open branch popup
+    // What came in: the commits of the fetched branch that the old tip did not have; the local
+    // ones now on top of it (not those the rebase dropped, already upstream). FETCH_HEAD is read
+    // right away: a fetch started meanwhile would rewrite it.
+    QByteArray fetched = readFetchHead(m_opts.repo.gitDir);
+    if (fetched.isEmpty())
+        fetched = "FETCH_HEAD";
+    const QString onto = QString::fromLatin1(fetched);
+    struct Outcome {
+        int theirs = -1, mine = -1;
+        QStringList conflicts; // the stashed changes did not apply again: kept in the stash
+        int pending = 3;
+    };
+    auto o = std::make_shared<Outcome>();
+    auto done = [this, o, branch, secs] {
+        if (--o->pending > 0)
+            return;
+        QString text;
+        if (o->theirs == 0)
+            text = QStringLiteral("分支 “%1” 已是最新").arg(branch) +
+                   (o->mine > 0 ? QStringLiteral("（本地有 %1 个提交尚未推送）").arg(o->mine) : QString());
+        else if (o->theirs > 0)
+            text = QStringLiteral("已更新分支 “%1”：拉取了 %2 个新提交").arg(branch).arg(o->theirs) +
+                   (o->mine > 0 ? QStringLiteral("，本地的 %1 个提交已变基到它们之后").arg(o->mine) : QString());
+        else
+            text = QStringLiteral("已更新分支 “%1”").arg(branch);
+        text += QStringLiteral("（用时 %1 秒）。").arg(secs, 0, 'f', 1);
+        if (o->conflicts.isEmpty()) {
+            reportPull(text, false);
+            return;
+        }
+        reportPull(text + QStringLiteral("但恢复自动贮藏的修改时有冲突（%1）：这些修改仍保存在贮藏里"
+                                         "（git stash list），解决冲突后可以用 git stash drop 删掉它。")
+                              .arg(someFiles(o->conflicts)),
+                   true);
+    };
+    auto count = [](const Git::Result& r) { return r.ok() ? r.out.trimmed().toInt() : -1; };
+    Git::runAsync({QStringLiteral("rev-list"), QStringLiteral("--count"), QString::fromLatin1(m_pullBefore) + QStringLiteral("..") + onto},
+                  m_dir, this, [o, done, count](const Git::Result& r) {
+                      o->theirs = count(r);
+                      done();
+                  });
+    Git::runAsync({QStringLiteral("rev-list"), QStringLiteral("--count"), onto + QStringLiteral("..HEAD")}, m_dir, this,
+                  [o, done, count](const Git::Result& r) {
+                      o->mine = count(r);
+                      done();
+                  });
+    Git::runAsync({QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--diff-filter=U")}, m_dir, this,
+                  [o, done](const Git::Result& r) {
+                      o->conflicts = splitLines(r.out);
+                      done();
+                  });
+}
+
+// In the popup's strip when it is open (a dialog would close it); otherwise problems in a
+// dialog and the rest in the status bar.
+void MainWindow::reportPull(const QString& text, bool problem, const QString& details)
+{
+    flashStatus(text);
+    if (m_branchPopup) {
+        m_branchPopup->showPrompt(htmlLines(text) + detailHtml(details, 4), {}, {}, problem);
+        return;
+    }
+    if (problem)
+        warn(QStringLiteral("更新当前分支"), text, details);
+}
+
+bool MainWindow::rebaseInProgress() const
+{
+    const QString g = m_opts.repo.gitDir;
+    return QFileInfo::exists(g + QStringLiteral("/rebase-merge")) ||
+           (QFileInfo::exists(g + QStringLiteral("/rebase-apply")) && !QFileInfo::exists(g + QStringLiteral("/rebase-apply/applying")));
+}
+
+void MainWindow::offerRebaseAbort(const QString& text, const QString& details)
+{
+    const QString hint = QStringLiteral("可以解决冲突后执行 git add 和 git rebase --continue 继续；"
+                                        "中止变基则回到变基开始前的状态，自动贮藏的修改也会恢复。");
+    if (m_branchPopup) {
+        m_branchPopup->showPrompt(htmlLines(text) + detailHtml(details, 3) + QStringLiteral("<br>") + htmlLines(hint),
+                                  QStringLiteral("中止变基"), [this] { abortRebase(); }, true);
+        return;
+    }
+    QMessageBox box(QMessageBox::Warning, QStringLiteral("更新当前分支"), text, QMessageBox::NoButton, this);
+    if (details.isEmpty())
+        box.setInformativeText(hint);
+    else
+        setOutputText(&box, details, true, hint);
+    QPushButton* abort = box.addButton(QStringLiteral("中止变基"), QMessageBox::AcceptRole);
+    box.addButton(QStringLiteral("稍后处理"), QMessageBox::RejectRole);
+    box.setDefaultButton(abort);
+    prepareDialog(&box);
+    box.exec();
+    if (box.clickedButton() == abort)
+        abortRebase();
+}
+
+void MainWindow::abortRebase()
+{
+    flashStatus(QStringLiteral("正在中止变基…"));
+    Git::runAsync({QStringLiteral("rebase"), QStringLiteral("--abort")}, m_dir, this, [this](const Git::Result& r) {
+        scheduleCheck(0);
+        if (!r.ok()) {
+            reportPull(QStringLiteral("中止变基失败。"), true, r.errorText());
+            return;
+        }
+        reportPull(QStringLiteral("已中止变基，分支回到了变基开始前的状态。"), false);
+        if (m_branchPopup)
+            queryBranches(false);
+    });
+}
+
+void MainWindow::updateRemoteStatus()
 {
     const bool busy = !m_fetchProc.isNull();
     const QString secs = busy ? QStringLiteral("%1 秒").arg(m_fetchClock.elapsed() / 1000) : QString();
+    const bool pull = m_remoteOp == RemoteOp::Pull;
+    const bool cancellable = !pullIntegrating();
     if (m_fetchLabel) {
-        m_fetchLabel->setText(busy ? QStringLiteral("正在获取远程更新 · %1 · %2").arg(m_fetchPhase, secs) : QString());
+        const QString what = pull ? QStringLiteral("正在更新分支 %1").arg(m_pullBranch) : QStringLiteral("正在获取远程更新");
+        m_fetchLabel->setText(busy ? QStringLiteral("%1 · %2 · %3").arg(what, m_fetchPhase, secs) : QString());
         m_fetchLabel->setVisible(busy);
+        m_fetchCancel->setToolTip(!cancellable ? QStringLiteral("已开始变基，不能中途取消")
+                                  : pull       ? QStringLiteral("停止 git pull")
+                                               : QStringLiteral("停止 git fetch"));
+        m_fetchCancel->setEnabled(cancellable);
         m_fetchCancel->setVisible(busy);
     }
     if (m_branchPopup)
-        m_branchPopup->setFetchState(busy, busy ? QStringLiteral("%1 · %2").arg(m_fetchPhase, secs) : lastFetchText());
+        m_branchPopup->setRemoteState(busy ? m_remoteOp : RemoteOp::None,
+                                      busy ? QStringLiteral("%1 · %2").arg(m_fetchPhase, secs) : lastFetchText(), QString(), cancellable);
 }
 
 void MainWindow::switchBranch(const QString& branch, const QString& track, const QString& ffTo)
