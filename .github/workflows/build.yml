@@ -71,6 +71,10 @@ jobs:
           $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
             Sort-Object FullName | Select-Object -Last 1
           if (-not $iscc) { throw 'ISCC.exe not found' }
+          "Inno Setup $($iscc.VersionInfo.ProductVersion)"
+          if (-not (Test-Path (Join-Path $iscc.DirectoryName 'Languages\ChineseSimplified.isl'))) {
+            '::warning::this Inno Setup has no ChineseSimplified.isl: the installer is English only'
+          }
           & $iscc.FullName /Qp "/DAppVersion=${{ steps.version.outputs.version }}" installer\gitk-ng.iss
           if ($LASTEXITCODE) { throw "ISCC failed: $LASTEXITCODE" }
 
