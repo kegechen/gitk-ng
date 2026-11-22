@@ -64,7 +64,8 @@ endif()
 
 if(MSVC)
     foreach(t IN LISTS GITK_TARGETS)
-        target_compile_options(${t} PRIVATE /utf-8 /W3 /permissive- /Zi)
+        target_compile_options(${t} PRIVATE /utf-8 /W3 /permissive- /Zi
+            "$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/src/msvc_compat.h>") # Qt 6.5 with VS 2026
         set_property(TARGET ${t} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
     endforeach()
     target_link_options(gg PRIVATE /DEBUG /OPT:REF /OPT:ICF)

@@ -98,7 +98,7 @@ gg -- src/               # 只看涉及 src/ 的提交
 
 需要：
 
-- Visual Studio 2022（“使用 C++ 的桌面开发”工作负载，自带 CMake 和 Ninja）
+- Visual Studio 2022 或 2026（“使用 C++ 的桌面开发”工作负载，自带 CMake 和 Ninja）
 - Qt 6.5.3 的 `msvc2019_64` 版本，装在 `C:\Qt` 或 `D:\Qt` 下；装在别处时把环境变量 `QTDIR` 设为 `...\6.5.3\msvc2019_64`
 
 ```
