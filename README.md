@@ -109,7 +109,7 @@ test.cmd fonts           # 只运行某一项测试
 
 界面测试使用 QtTest 的 `offscreen` 平台：窗口只在内存里渲染，不会弹出窗口，也不会操作鼠标和键盘；截图保存在 `build\test-out`。
 
-打安装包需要 [Inno Setup](https://jrsoftware.org/isinfo.php) 6 或更高版本：
+打安装包需要 [Inno Setup](https://jrsoftware.org/isinfo.php) 6 或更高版本（7.1 起才带简体中文界面，更早的版本打出的安装包只有英文界面）：
 
 ```
 ISCC /DAppVersion=1.0.0 installer\gitk-ng.iss   # 输出到 build\installer

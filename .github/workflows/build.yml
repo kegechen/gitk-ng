@@ -66,16 +66,24 @@ jobs:
 
       - name: Installer
         shell: pwsh
+        env:
+          # 7.1 is the first release with the Simplified Chinese translation (the runner has 6.x)
+          INNO_VERSION: 7.1.1
         run: |
-          choco upgrade innosetup -y --no-progress | Out-Null
-          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
-            Sort-Object FullName | Select-Object -Last 1
-          if (-not $iscc) { throw 'ISCC.exe not found' }
-          "Inno Setup $($iscc.VersionInfo.ProductVersion)"
-          if (-not (Test-Path (Join-Path $iscc.DirectoryName 'Languages\ChineseSimplified.isl'))) {
-            '::warning::this Inno Setup has no ChineseSimplified.isl: the installer is English only'
+          $file = "innosetup-$env:INNO_VERSION-x64.exe"
+          $tag = 'is-' + $env:INNO_VERSION.Replace('.', '_')
+          $exe = Join-Path $env:RUNNER_TEMP $file
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/$file" -OutFile $exe
+          $sig = Get-AuthenticodeSignature $exe
+          "$file signed by: $($sig.SignerCertificate.Subject) ($($sig.Status))"
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Pyrsys B.V.,*') { # Inno Setup's publisher
+            throw "unexpected signature on $file"
           }
-          & $iscc.FullName /Qp "/DAppVersion=${{ steps.version.outputs.version }}" installer\gitk-ng.iss
+          $inno = Join-Path $env:RUNNER_TEMP 'inno'
+          Start-Process $exe -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$inno"
+          if (-not (Test-Path "$inno\ISCC.exe")) { throw 'ISCC.exe not found' }
+          if (-not (Test-Path "$inno\Languages\ChineseSimplified.isl")) { throw 'no ChineseSimplified.isl' }
+          & "$inno\ISCC.exe" /Qp "/DAppVersion=${{ steps.version.outputs.version }}" installer\gitk-ng.iss
           if ($LASTEXITCODE) { throw "ISCC failed: $LASTEXITCODE" }
 
       - name: Installer smoke test
