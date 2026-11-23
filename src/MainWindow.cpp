@@ -113,6 +113,11 @@ QToolButton* textButton(QWidget* parent, const QString& text, const QString& tip
     return b;
 }
 
+QString sideBySideTip()
+{
+    return QStringLiteral("并排对比：左边是旧版本，右边是新版本，改动的字符会标出（类似 Beyond Compare）。\n再次点击回到统一差异（git diff）风格。");
+}
+
 // Menu button whose chevron is painted with the icon font into the right padding that the
 // style sheet reserves for [dropdown="true"]. A "▾" in the label would need a fallback face.
 class DropButton : public QToolButton {
@@ -723,10 +728,16 @@ void MainWindow::buildUi()
     dl->addWidget(buildDiffBar());
     traceMark("ui_diffbar");
     m_diff = new DiffView(m_textPage);
+    m_diff->setSideBySide(m_sideBySide);
     dl->addWidget(m_diff, 1);
     m_diffStack->addWidget(m_textPage);
     connect(m_diff, &DiffView::linkActivated, this, &MainWindow::onLinkActivated);
     connect(m_diff, &DiffView::hitsChanged, this, &MainWindow::updateMatchLabel);
+    connect(m_diff, &DiffView::sideBySideAvailable, this, [this](bool can) {
+        m_sbsBtn->setEnabled(can);
+        m_sbsBtn->setToolTip(can ? sideBySideTip()
+                                 : QStringLiteral("合并提交的组合差异（--cc）没有“旧 / 新”两侧，无法并排显示。\n开启“对比第一父提交”后可以并排查看。"));
+    });
     connect(m_diff, &DiffView::currentFileChanged, this, [this](int f) {
         if (m_files && m_fileOnly.isEmpty() && !blobShown()) // (hidden while a picture is shown)
             m_files->setCurrentFile(f);
@@ -1083,6 +1094,14 @@ QWidget* MainWindow::buildDiffBar()
     });
     h->addWidget(m_mergeBtn);
 
+    m_sbsBtn = textButton(bar, QStringLiteral("并排"), sideBySideTip(), true);
+    m_sbsBtn->setChecked(m_sideBySide);
+    connect(m_sbsBtn, &QToolButton::toggled, this, [this](bool on) {
+        m_sideBySide = on;
+        m_diff->setSideBySide(on);
+    });
+    h->addWidget(m_sbsBtn);
+
     m_wsBtn = textButton(bar, QStringLiteral("忽略空白"), QStringLiteral("忽略空白字符的改动（-w）"), true);
     m_wsBtn->setChecked(m_ignoreWs);
     connect(m_wsBtn, &QToolButton::toggled, this, [this](bool on) {
@@ -1161,6 +1180,7 @@ void MainWindow::loadSettings()
     m_themeMode = ThemeMode(std::clamp(s.value(QStringLiteral("theme"), 0).toInt(), 0, 2));
     m_context = s.value(QStringLiteral("context"), 3).toInt();
     m_ignoreWs = s.value(QStringLiteral("ignoreWs"), false).toBool();
+    m_sideBySide = s.value(QStringLiteral("sideBySide"), false).toBool();
     m_mergeFirstParent = s.value(QStringLiteral("mergeFirstParent"), false).toBool();
 }
 
@@ -1199,6 +1219,7 @@ void MainWindow::saveSettings()
     s.remove(QStringLiteral("fontDelta")); // before zoom levels: 0.5 pt steps
     s.setValue(QStringLiteral("context"), m_context);
     s.setValue(QStringLiteral("ignoreWs"), m_ignoreWs);
+    s.setValue(QStringLiteral("sideBySide"), m_sideBySide);
     s.setValue(QStringLiteral("mergeFirstParent"), m_mergeFirstParent);
     s.sync();
 }

@@ -321,6 +321,7 @@ private:
     QToolButton* m_wsBtn = nullptr;
     QToolButton* m_ctxBtn = nullptr;
     QToolButton* m_mergeBtn = nullptr;
+    QToolButton* m_sbsBtn = nullptr;
     QLabel* m_filesTitle = nullptr;
 
     // status
@@ -381,6 +382,7 @@ private:
     QString m_shownKey;
     int m_context = 3;
     bool m_ignoreWs = false;
+    bool m_sideBySide = false; // the diff shown side by side (old | new) instead of git diff style
     bool m_mergeFirstParent = false;
     QString m_fileOnly;        // diff limited to a single file (huge commits)
     bool m_keepFileList = false;

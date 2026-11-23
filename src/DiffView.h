@@ -10,7 +10,8 @@
 #include <utility>
 #include <vector>
 
-// Custom-painted, virtualised viewer for commit headers + unified diffs.
+// Custom-painted, virtualised viewer for commit headers + unified diffs, optionally shown side by
+// side (old version left, new version right; see SplitDiff.h).
 // Only visible lines are laid out and drawn, so 100k-line diffs scroll as
 // smoothly as tiny ones and opening a commit costs O(visible lines).
 class DiffView : public QAbstractScrollArea {
@@ -29,6 +30,13 @@ public:
     int currentFile() const { return m_curFile; }
     const std::vector<FileEntry>& files() const { return m_files; }
     int lineCount() const { return int(m_lines.size()); }
+
+    // ---- side-by-side layout (off: the git diff style). Combined diffs of merges (--cc) have no
+    // old / new side and stay unified whatever is asked: canSideBySide() tells.
+    void setSideBySide(bool on);
+    bool sideBySide() const { return m_wantSplit; }
+    bool sideBySideActive() const { return m_split; }
+    bool canSideBySide() const { return m_canSplit; }
 
     bool hasSelection() const;
     QString selectedText() const;
@@ -52,6 +60,7 @@ signals:
     void linkActivated(const QString& link);
     void currentFileChanged(int file);
     void hitsChanged(); // the occurrences, or which one is current
+    void sideBySideAvailable(bool can); // canSideBySide() changed (a new document)
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -79,16 +88,26 @@ private:
     int lineAtY(int docY) const;
     const QFont& fontFor(quint8 kind) const;
     bool isMono(quint8 kind) const { return kind >= LkMeta; }
-    bool scrollsH(quint8 kind) const { return kind != LkFileHeader; }
-    qreal originX(int i) const;
+    bool scrollsH(int i) const;
+    // Where the text of line i starts (x = 0: the viewport's left edge, before horizontal scrolling);
+    // `side` picks the pane of a side-by-side row.
+    qreal originX(int i, int side = 0) const;
+    int gutterOf(const DiffLine& l) const { return !m_split && l.kind >= LkMeta ? m_gutterW : 0; }
+    int paneW() const; // width of the left pane (the right one gets what is left after the divider)
+    int sideAtX(int x) const { return m_split && x > paneW() ? 1 : 0; }
+    static const QString& textOf(const DiffLine& l, int side) { return side && l.split ? l.text2 : l.text; }
+    void setSplit(bool on); // switches the document between its unified and side-by-side form
+    void paintSplitRow(QPainter& p, int i, int y, int sx, const Pos* s0, const Pos* s1);
+    void paintCell(QPainter& p, int i, int side, int y, int sx, const Pos* s0, const Pos* s1);
     // Mono lines: characters the mono face lacks are drawn with m_monoAlt explicitly instead of
     // leaving them to Qt's font merging (whose first use costs 0.4-0.9 s, see Theme::uiFont).
     bool plainMono(QStringView s) const;
     qreal monoAdvance(QStringView s) const;
     void drawMono(QPainter& p, const QPointF& pt, const QString& s) const;
-    qreal colX(int i, int col) const;
-    int colAt(int i, qreal x, bool round) const;
-    Pos posAt(const QPoint& vp) const;
+    qreal colX(int i, int col, int side = 0) const;
+    int colAt(int i, qreal x, bool round, int side = 0) const;
+    // The position under a point; `side` (-1: the pane the point is in) picks the pane of side-by-side rows.
+    Pos posAt(const QPoint& vp, int side = -1) const;
     int linkAt(const QPoint& vp, int* lineOut = nullptr) const;
     bool selection(Pos& a, Pos& b) const;
     void paintLine(QPainter& p, int i, int y, int sx, const Pos* s0, const Pos* s1);
@@ -100,6 +119,7 @@ private:
         int line = 0;
         int col = 0;
         int len = 0;
+        int side = 0; // side-by-side rows: 0 old (left), 1 new (right)
     };
     void findHits();
     void revealHit(const Hit& h);
@@ -107,6 +127,15 @@ private:
     std::pair<int, int> hitsOn(int i) const;
 
     std::vector<DiffLine> m_lines;
+    // side-by-side: m_lines holds the rows; the unified document is kept here, with the source line
+    // each row stems from
+    std::vector<DiffLine> m_src;
+    std::vector<int> m_rowSrc;
+    bool m_wantSplit = false; // asked for
+    bool m_canSplit = true;   // the document has an old / new side
+    bool m_split = false;     // m_lines are side-by-side rows
+    int m_selSide = 0;        // the pane a selection is made in (side-by-side)
+    int m_cellW = 0;          // widest cell of the side-by-side rows
     std::vector<FileEntry> m_files;
     QStringList m_links;
     std::vector<int> m_tops;

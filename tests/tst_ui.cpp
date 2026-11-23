@@ -14,6 +14,7 @@
 #include "ImageDiff.h"
 #include "MainWindow.h"
 #include "PickerPopup.h"
+#include "SplitDiff.h"
 #include "Theme.h"
 #include "ZoomBubble.h"
 
@@ -1577,6 +1578,185 @@ private slots:
         // a face that is not installed (settings from another machine): the default
         Theme::setFontChoice(QStringLiteral("No Such Font 4711"), QStringLiteral("No Such Mono 4711"));
         QVERIFY(Theme::uiChoice().isEmpty() && Theme::monoChoice().isEmpty());
+    }
+
+    // Side-by-side diff: the same document in two columns (old | new). Changed lines are paired,
+    // the surplus faces an empty cell, a selection / copy stays in one pane, a search hit is on
+    // the side it is found on, a merge's combined diff stays unified; the unified form comes back.
+    void sideBySide()
+    {
+        const QByteArray patch =
+            "diff --git a/f.txt b/f.txt\n"
+            "index 111..222 100644\n"
+            "--- a/f.txt\n"
+            "+++ b/f.txt\n"
+            "@@ -1,5 +1,7 @@\n"
+            " keep one\n"
+            "-int x = 1;\n"
+            "-gone\n"
+            "+int x = 22;\n"
+            " keep two\n"
+            "+added tail\n"
+            "+added tail 2\n"
+            "+" + QByteArray(160, 'x') + "\n"
+            " keep three\n";
+        ParsedDiff pd;
+        parseDiff(patch, 0, pd, 1000);
+        QCOMPARE(pd.lines.size(), size_t(11));
+
+        DiffView v;
+        v.resize(1000, 400);
+        v.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&v));
+        v.setContent(pd.lines, pd.files, {});
+        QVERIFY(!v.sideBySide() && !v.sideBySideActive()); // the git diff style is the default
+        QCOMPARE(v.lineCount(), 11);
+        const int plainRange = v.horizontalScrollBar()->maximum();
+
+        v.setSideBySide(true);
+        QVERIFY(v.sideBySideActive());
+        QCOMPARE(v.lineCount(), 10);
+        QCOMPARE(v.files().at(0).line, 0);
+        const auto& rows = v.m_lines;
+        QVERIFY(rows[2].split && rows[2].kind == LkCtx && rows[2].kind2 == LkCtx);
+        QCOMPARE(rows[2].text, QStringLiteral("keep one"));
+        QCOMPARE(rows[2].text2, QStringLiteral("keep one"));
+        // a changed line faces its new version, the changed characters marked
+        QCOMPARE(rows[3].kind, quint8(LkDel));
+        QCOMPARE(rows[3].kind2, quint8(LkAdd));
+        QCOMPARE(rows[3].text, QStringLiteral("int x = 1;"));
+        QCOMPARE(rows[3].text2, QStringLiteral("int x = 22;"));
+        QCOMPARE(rows[3].oldNo, 2);
+        QCOMPARE(rows[3].newNo, 2);
+        QCOMPARE(rows[3].marks.size(), qsizetype(1));
+        QCOMPARE(rows[3].marks[0].start, 8);
+        QCOMPARE(rows[3].marks[0].len, 1);
+        QCOMPARE(rows[3].marks2[0].len, 2);
+        // a removed line with no partner: an empty cell on the right
+        QCOMPARE(rows[4].kind, quint8(LkDel));
+        QCOMPARE(rows[4].kind2, quint8(LkGap));
+        QCOMPARE(rows[4].oldNo, 3);
+        QCOMPARE(rows[4].newNo, 0);
+        QCOMPARE(rows[5].oldNo, 4);
+        QCOMPARE(rows[5].newNo, 3);
+        // added lines with no partner: an empty cell on the left
+        QCOMPARE(rows[6].kind, quint8(LkGap));
+        QCOMPARE(rows[6].kind2, quint8(LkAdd));
+        QCOMPARE(rows[6].newNo, 4);
+        QCOMPARE(rows[9].oldNo, 5);
+        QCOMPARE(rows[9].newNo, 7);
+        // the long cell scrolls both panes
+        QVERIFY(v.horizontalScrollBar()->maximum() > plainRange);
+        v.grab(); // paints
+
+        // a selection stays in the pane it began in; empty cells have nothing to copy
+        v.m_selSide = 0;
+        v.m_anchor = {3, 0};
+        v.m_caret = {5, 8};
+        QCOMPARE(v.selectedText(), QStringLiteral("int x = 1;\ngone\nkeep two"));
+        v.m_selSide = 1;
+        v.m_anchor = {5, 0};
+        v.m_caret = {7, 12};
+        QCOMPARE(v.selectedText(), QStringLiteral("keep two\nadded tail\nadded tail 2"));
+        v.m_selSide = 0;
+        v.m_anchor = {5, 0};
+        v.m_caret = {7, 0};
+        QCOMPARE(v.selectedText(), QStringLiteral("keep two"));
+        // a click picks the pane by its x
+        const int midY = v.m_tops[3] + v.m_monoH / 2 - v.verticalScrollBar()->value();
+        QTest::mouseClick(v.viewport(), Qt::LeftButton, {}, QPoint(v.viewport()->width() - 40, midY));
+        QCOMPARE(v.m_selSide, 1);
+        QTest::mouseClick(v.viewport(), Qt::LeftButton, {}, QPoint(v.paneW() - 40, midY));
+        QCOMPARE(v.m_selSide, 0);
+
+        // hits: on the side of the line they are found on; a context row once
+        v.setHighlight({QStringLiteral("added")}, Qt::CaseInsensitive, 1u << LkAdd);
+        QCOMPARE(v.hitCount(), 2);
+        QCOMPARE(v.m_hits[0].side, 1);
+        QCOMPARE(v.m_hits[0].line, 6);
+        v.setHighlight({QStringLiteral("gone")}, Qt::CaseInsensitive, 1u << LkDel);
+        QCOMPARE(v.hitCount(), 1);
+        QCOMPARE(v.m_hits[0].side, 0);
+        QCOMPARE(v.m_hits[0].line, 4);
+        v.setHighlight({QStringLiteral("keep")}, Qt::CaseInsensitive, 1u << LkCtx);
+        QCOMPARE(v.hitCount(), 3);
+        v.setCurrentHit(2);
+        v.grab();
+        v.setHighlight({}, Qt::CaseInsensitive, 0);
+        QCOMPARE(v.hitCount(), 0);
+        shot(&v, QStringLiteral("07_side_by_side_view"));
+
+        // back to the git diff style: the document as it was
+        v.setSideBySide(false);
+        QVERIFY(!v.sideBySideActive());
+        QCOMPARE(v.lineCount(), 11);
+        QCOMPARE(v.files().at(0).line, 0);
+        QCOMPARE(v.m_lines[3].text, QStringLiteral("-int x = 1;"));
+        QCOMPARE(v.m_lines[5].text, QStringLiteral("+int x = 22;"));
+        QCOMPARE(v.horizontalScrollBar()->maximum(), plainRange);
+
+        // a combined diff (two +/- columns) has no old / new side: it stays unified
+        v.setSideBySide(true);
+        std::vector<DiffLine> merged = pd.lines;
+        merged[3].prefix = 2;
+        QSignalSpy avail(&v, &DiffView::sideBySideAvailable);
+        v.setContent(merged, pd.files, {});
+        QVERIFY(!v.canSideBySide() && !v.sideBySideActive());
+        QCOMPARE(v.lineCount(), 11);
+        QCOMPARE(avail.count(), 1);
+        QVERIFY(!avail.at(0).at(0).toBool());
+        v.setContent(pd.lines, pd.files, {});
+        QVERIFY(v.canSideBySide() && v.sideBySideActive()); // asked for, and possible again
+        QCOMPARE(avail.count(), 2);
+        v.setSideBySide(false);
+
+        // a file without final newline: the old line still faces the new one, the note follows
+        {
+            ParsedDiff nd;
+            parseDiff("diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-old end\n\\ No newline at end of file\n+new end\n", 0, nd, 100);
+            QCOMPARE(nd.lines.size(), size_t(5));
+            const SplitDoc sd = splitDiff(nd.lines);
+            QCOMPARE(sd.lines.size(), size_t(4)); // bar, hunk, the pair, the note
+            QVERIFY(sd.lines[2].split && sd.lines[2].kind == LkDel && sd.lines[2].kind2 == LkAdd);
+            QCOMPARE(sd.lines[2].text, QStringLiteral("old end"));
+            QCOMPARE(sd.lines[2].text2, QStringLiteral("new end"));
+            QVERIFY(!sd.lines[3].split && sd.lines[3].kind == LkMeta);
+            QCOMPARE(sd.rowOf[2], 2); // old line, new line (src 4) and the note (src 3)
+            QCOMPARE(sd.rowOf[4], 2);
+            QCOMPARE(sd.rowOf[3], 3);
+            QCOMPARE(sd.srcOf[3], 2); // never goes back: the rows' sources stay in order
+        }
+        // lines that only share their indentation are not marked character by character
+        {
+            std::vector<DiffLine> l(2);
+            l[0].kind = LkDel;
+            l[0].prefix = 1;
+            l[0].text = QStringLiteral("-    beta");
+            l[1].kind = LkAdd;
+            l[1].prefix = 1;
+            l[1].text = QStringLiteral("+    zulu");
+            const SplitDoc sd = splitDiff(l);
+            QCOMPARE(sd.lines.size(), size_t(1));
+            QVERIFY(sd.lines[0].marks.isEmpty() && sd.lines[0].marks2.isEmpty());
+        }
+
+        // the button of the diff bar, on a real commit; the choice stays across commits
+        QVERIFY(showCommit(m_kid1));
+        QVERIFY(!diff()->sideBySideActive());
+        QVERIFY(w->m_sbsBtn->isEnabled());
+        w->m_sbsBtn->click();
+        QVERIFY(diff()->sideBySideActive());
+        QVERIFY(w->m_sideBySide);
+        bool added = false;
+        for (const DiffLine& l : diff()->m_lines)
+            added = added || (l.split && l.kind == LkGap && l.kind2 == LkAdd && l.text2.startsWith(QLatin1String("k1.txt")));
+        QVERIFY(added);
+        shot(w, QStringLiteral("07_side_by_side"));
+        QVERIFY(showCommit(m_base));
+        QVERIFY(diff()->sideBySideActive());
+        w->m_sbsBtn->click();
+        QVERIFY(!diff()->sideBySideActive());
+        QVERIFY(!w->m_sideBySide);
     }
 
     // Image files: clicking one shows the two pictures (scaled to fit) instead of the text diff;

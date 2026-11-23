@@ -24,6 +24,7 @@ enum LineKind : quint8 {
     LkAdd,
     LkDel,
     LkCtx,
+    LkGap, // side-by-side only: the empty cell facing a line the other version lacks
 };
 
 enum SpanStyle : quint8 {
@@ -40,6 +41,11 @@ struct DiffSpan {
     int link = -1;
 };
 
+struct TextRange {
+    int start = 0;
+    int len = 0;
+};
+
 struct DiffLine {
     QString text;
     QString label;           // LkField only
@@ -50,6 +56,14 @@ struct DiffLine {
     qint32 cols = 0;   // visual columns for monospace lines
     quint8 kind = LkCtx;
     quint8 prefix = 0; // number of leading +/- marker columns
+
+    // Side-by-side rows (see SplitDiff.h): one row holds the old version's line (text, kind, oldNo)
+    // and the new version's (text2, kind2, newNo), both without +/- markers.
+    bool split = false;
+    quint8 kind2 = LkCtx;
+    qint32 cols2 = 0;
+    QString text2;
+    QVector<TextRange> marks, marks2; // the changed part of a cell whose partner line differs
 };
 
 struct FileEntry {
@@ -89,10 +103,6 @@ qsizetype parseShowHeader(const QByteArray& data, CommitMeta& meta);
 int visualColumns(QStringView s);
 QString expandTabs(QStringView s, int tab = 4);
 
-struct TextRange {
-    int start = 0;
-    int len = 0;
-};
 // Every occurrence of any of `terms` in `s` at or after `from`, in order; overlapping or touching
 // occurrences are merged into one range (search highlighting).
 QVector<TextRange> findTerms(QStringView s, const QStringList& terms, Qt::CaseSensitivity cs, int from = 0);

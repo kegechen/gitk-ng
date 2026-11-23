@@ -1,5 +1,6 @@
 #include "DiffView.h"
 
+#include "SplitDiff.h"
 #include "Theme.h"
 
 #include <QApplication>
@@ -87,9 +88,26 @@ int DiffView::kindHeight(quint8 kind) const
     }
 }
 
-qreal DiffView::originX(int i) const
+int DiffView::paneW() const
 {
-    switch (m_lines[size_t(i)].kind) {
+    return (viewport()->width() - 1) / 2;
+}
+
+bool DiffView::scrollsH(int i) const
+{
+    const DiffLine& L = m_lines[size_t(i)];
+    if (L.kind == LkFileHeader)
+        return false;
+    // side by side, hunk headers and notes run across both panes and stay put
+    return !m_split || L.split || L.kind < LkMeta;
+}
+
+qreal DiffView::originX(int i, int side) const
+{
+    const DiffLine& L = m_lines[size_t(i)];
+    if (L.split)
+        return (side ? paneW() + 1 : 0) + m_numW + 10;
+    switch (L.kind) {
     case LkField: return m_pad + m_labelW;
     case LkFileHeader: return m_pad + 28;
     case LkNotice: return m_pad + 10;
@@ -98,7 +116,7 @@ qreal DiffView::originX(int i) const
     case LkInfo:
     case LkBlank:
     case LkSeparator: return m_pad;
-    default: return m_gutterW + 10;
+    default: return m_split ? m_pad : m_gutterW + 10;
     }
 }
 
@@ -171,26 +189,28 @@ void DiffView::drawMono(QPainter& p, const QPointF& pt, const QString& s) const
     p.setFont(mono);
 }
 
-qreal DiffView::colX(int i, int col) const
+qreal DiffView::colX(int i, int col, int side) const
 {
     const DiffLine& L = m_lines[size_t(i)];
-    col = std::clamp(col, 0, int(L.text.size()));
+    const QString& text = textOf(L, side);
+    col = std::clamp(col, 0, int(text.size()));
     if (isMono(L.kind)) {
-        if (plainMono(L.text))
+        if (plainMono(text))
             return col * m_charW;
-        return monoAdvance(QStringView(L.text).left(col));
+        return monoAdvance(QStringView(text).left(col));
     }
-    return QFontMetricsF(fontFor(L.kind)).horizontalAdvance(L.text.left(col));
+    return QFontMetricsF(fontFor(L.kind)).horizontalAdvance(text.left(col));
 }
 
-int DiffView::colAt(int i, qreal x, bool round) const
+int DiffView::colAt(int i, qreal x, bool round, int side) const
 {
     const DiffLine& L = m_lines[size_t(i)];
-    const int len = int(L.text.size());
+    const QString& text = textOf(L, side);
+    const int len = int(text.size());
     if (x <= 0)
         return 0;
     const bool mono = isMono(L.kind);
-    if (mono && plainMono(L.text)) {
+    if (mono && plainMono(text)) {
         const int c = round ? int(std::lround(x / m_charW)) : int(std::floor(x / m_charW));
         return std::clamp(c, 0, len);
     }
@@ -198,9 +218,9 @@ int DiffView::colAt(int i, qreal x, bool round) const
     qreal acc = 0;
     for (int k = 0; k < len;) {
         // measure whole code points: a lone surrogate has no glyph anywhere
-        const int n = L.text.at(k).isHighSurrogate() && k + 1 < len && L.text.at(k + 1).isLowSurrogate() ? 2 : 1;
-        const QString cp = L.text.mid(k, n);
-        const char32_t u = n == 2 ? QChar::surrogateToUcs4(L.text.at(k), L.text.at(k + 1)) : L.text.at(k).unicode();
+        const int n = text.at(k).isHighSurrogate() && k + 1 < len && text.at(k + 1).isLowSurrogate() ? 2 : 1;
+        const QString cp = text.mid(k, n);
+        const char32_t u = n == 2 ? QChar::surrogateToUcs4(text.at(k), text.at(k + 1)) : text.at(k).unicode();
         const bool alt = mono && u >= 0x80 && !m_monoRaw.supportsCharacter(u);
         const qreal cw = (alt ? fa : fm).horizontalAdvance(cp);
         if (round ? (acc + cw / 2 > x) : (acc + cw > x))
@@ -243,15 +263,22 @@ void DiffView::relayout()
         m_numW = m_gutterW = 0;
     }
     // content width for the horizontal scrollbar
-    qreal w = 0;
+    qreal w = 0, cw = 0;
     for (size_t i = 0; i < n; ++i) {
         const DiffLine& L = m_lines[i];
         if (L.kind == LkFileHeader || L.kind == LkBlank || L.kind == LkSeparator)
+            continue;
+        if (L.split) { // the panes scroll together: the widest cell of either
+            cw = std::max(cw, std::max(L.cols, L.cols2) * m_charW);
+            continue;
+        }
+        if (!scrollsH(int(i)))
             continue;
         const qreal tw = isMono(L.kind) ? L.cols * m_charW : QFontMetricsF(fontFor(L.kind)).horizontalAdvance(L.text);
         w = std::max(w, originX(int(i)) + tw);
     }
     m_contentW = int(std::ceil(w)) + m_pad * 2;
+    m_cellW = int(std::ceil(cw));
     updateScrollBars();
 }
 
@@ -263,8 +290,14 @@ void DiffView::updateScrollBars()
     verticalScrollBar()->setRange(0, std::max(0, total - vh));
     verticalScrollBar()->setPageStep(std::max(1, vh - m_monoH * 2));
     verticalScrollBar()->setSingleStep(m_monoH);
-    horizontalScrollBar()->setRange(0, std::max(0, m_contentW - vw));
-    horizontalScrollBar()->setPageStep(std::max(1, vw));
+    int hmax = std::max(0, m_contentW - vw);
+    int hpage = vw;
+    if (m_split) {
+        hpage = paneW() - m_numW;
+        hmax = std::max(hmax, m_numW + 10 + m_cellW + m_pad - paneW());
+    }
+    horizontalScrollBar()->setRange(0, hmax);
+    horizontalScrollBar()->setPageStep(std::max(1, hpage));
     horizontalScrollBar()->setSingleStep(int(m_charW * 4));
 }
 
@@ -279,8 +312,23 @@ int DiffView::lineAtY(int docY) const
 
 void DiffView::setContent(std::vector<DiffLine> lines, std::vector<FileEntry> files, QStringList links)
 {
-    m_lines = std::move(lines);
+    const bool can = canSplitDiff(lines);
+    m_split = m_wantSplit && can;
+    m_selSide = 0;
     m_files = std::move(files);
+    if (m_split) {
+        m_src = std::move(lines);
+        SplitDoc d = splitDiff(m_src);
+        m_lines = std::move(d.lines);
+        m_rowSrc = std::move(d.srcOf);
+        for (FileEntry& f : m_files)
+            if (f.line >= 0 && size_t(f.line) < d.rowOf.size())
+                f.line = d.rowOf[size_t(f.line)];
+    } else {
+        m_lines = std::move(lines);
+        m_src.clear();
+        m_rowSrc.clear();
+    }
     m_links = std::move(links);
     m_message.clear();
     m_anchor = m_caret = Pos();
@@ -294,11 +342,72 @@ void DiffView::setContent(std::vector<DiffLine> lines, std::vector<FileEntry> fi
     viewport()->update();
     updateCurrentFile();
     emit hitsChanged();
+    if (can != m_canSplit) {
+        m_canSplit = can;
+        emit sideBySideAvailable(can);
+    }
+}
+
+void DiffView::setSideBySide(bool on)
+{
+    if (m_wantSplit == on)
+        return;
+    m_wantSplit = on;
+    if ((on && m_canSplit) != m_split)
+        setSplit(on && m_canSplit);
+}
+
+void DiffView::setSplit(bool on)
+{
+    // the line at the top of the view stays there
+    int anchor = -1, off = 0;
+    if (!m_lines.empty()) {
+        const int top = lineAtY(verticalScrollBar()->value());
+        anchor = m_split ? m_rowSrc[size_t(top)] : top;
+        off = verticalScrollBar()->value() - m_tops[size_t(top)];
+    }
+    if (on) {
+        m_src = std::move(m_lines);
+        SplitDoc d = splitDiff(m_src);
+        m_lines = std::move(d.lines);
+        m_rowSrc = std::move(d.srcOf);
+        for (FileEntry& f : m_files)
+            if (f.line >= 0 && size_t(f.line) < d.rowOf.size())
+                f.line = d.rowOf[size_t(f.line)];
+    } else {
+        for (FileEntry& f : m_files)
+            if (f.line >= 0 && size_t(f.line) < m_rowSrc.size())
+                f.line = m_rowSrc[size_t(f.line)];
+        m_lines = std::move(m_src);
+        m_src.clear();
+        m_rowSrc.clear();
+    }
+    m_split = on;
+    m_selSide = 0;
+    m_anchor = m_caret = Pos();
+    m_hoverLink = m_hoverLine = -1;
+    m_pressLink = -1;
+    relayout();
+    int row = std::max(0, anchor);
+    if (on && anchor >= 0)
+        row = std::max(0, int(std::upper_bound(m_rowSrc.begin(), m_rowSrc.end(), anchor) - m_rowSrc.begin()) - 1);
+    if (!m_lines.empty()) {
+        row = std::min(row, int(m_lines.size()) - 1);
+        verticalScrollBar()->setValue(m_tops[size_t(row)] + std::min(off, kindHeight(m_lines[size_t(row)].kind) - 1));
+    }
+    const int cur = m_curHit;
+    findHits();
+    m_curHit = std::min(cur, hitCount() - 1);
+    viewport()->update();
+    updateCurrentFile();
+    emit hitsChanged();
 }
 
 void DiffView::setMessage(const QString& msg)
 {
     m_lines.clear();
+    m_src.clear();
+    m_rowSrc.clear();
     m_files.clear();
     m_links.clear();
     m_message = msg;
@@ -315,6 +424,17 @@ void DiffView::setMessage(const QString& msg)
 
 void DiffView::updateLine(int index, const QString& text, const QVector<DiffSpan>& spans)
 {
+    if (m_split) { // `index` counts the unified lines: edit those and derive the rows again
+        if (index < 0 || index >= int(m_src.size()))
+            return;
+        DiffLine& S = m_src[size_t(index)];
+        S.text = text;
+        S.spans = spans;
+        S.cols = visualColumns(text);
+        setSplit(false);
+        setSplit(true);
+        return;
+    }
     if (index < 0 || index >= int(m_lines.size()))
         return;
     DiffLine& L = m_lines[size_t(index)];
@@ -380,6 +500,18 @@ void DiffView::findHits()
         return;
     for (size_t i = 0; i < m_lines.size(); ++i) {
         const DiffLine& L = m_lines[i];
+        if (L.split) {
+            for (int side = 0; side < 2; ++side) {
+                const quint8 kind = side ? L.kind2 : L.kind;
+                const QString& text = textOf(L, side);
+                // a context row reads the same on both sides: found once
+                if (!(m_hlKinds & (1u << kind)) || text.isEmpty() || (side && kind == LkCtx))
+                    continue;
+                for (const TextRange& r : findTerms(text, m_hlTerms, m_hlCase))
+                    m_hits.push_back({int(i), r.start, r.len, side});
+            }
+            continue;
+        }
         if (!(m_hlKinds & (1u << L.kind)) || L.text.isEmpty())
             continue;
         // not the +/- markers of a diff line
@@ -438,16 +570,20 @@ void DiffView::revealHit(const Hit& h)
     const int cover = L.kind >= LkMeta ? m_fileH - m_fileGap : 0;
     if (top < sy + cover || bottom > sy + vh)
         v->setValue(top - std::max(cover + m_monoH, vh / 3));
-    if (!scrollsH(L.kind))
+    if (!scrollsH(h.line))
         return;
     QScrollBar* hs = horizontalScrollBar();
-    const int vw = viewport()->width();
-    const int left = L.kind >= LkMeta ? m_gutterW : 0; // the gutter does not scroll
-    const qreal ox = originX(h.line);
-    const qreal x0 = ox + colX(h.line, h.col), x1 = ox + colX(h.line, h.col + h.len);
+    // the part of the viewport the text shows in: the gutter does not scroll
+    int left = gutterOf(L), right = viewport()->width();
+    if (L.split) {
+        left = (h.side ? paneW() + 1 : 0) + m_numW;
+        right = h.side ? viewport()->width() : paneW();
+    }
+    const qreal ox = originX(h.line, h.side);
+    const qreal x0 = ox + colX(h.line, h.col, h.side), x1 = ox + colX(h.line, h.col + h.len, h.side);
     const int sx = hs->value();
-    if (x0 - sx < left || x1 - sx > vw - m_pad)
-        hs->setValue(x1 + m_pad <= vw ? 0 : int(x0 - left - (vw - left) / 3));
+    if (x0 - sx < left || x1 - sx > right - m_pad)
+        hs->setValue(x1 + m_pad <= right ? 0 : int(x0 - left - (right - left) / 3));
 }
 
 void DiffView::resizeEvent(QResizeEvent* e)
@@ -569,6 +705,10 @@ void DiffView::paintLine(QPainter& p, int i, int y, int sx, const Pos* s0, const
     const int w = viewport()->width();
     const int h = kindHeight(L.kind);
 
+    if (L.split) {
+        paintSplitRow(p, i, y, sx, s0, s1);
+        return;
+    }
     if (L.kind == LkFileHeader) {
         paintFileBar(p, L.file, y + m_fileGap, h - m_fileGap);
         return;
@@ -593,7 +733,8 @@ void DiffView::paintLine(QPainter& p, int i, int y, int sx, const Pos* s0, const
     if (bg.isValid())
         p.fillRect(QRect(0, y, w, h), bg);
 
-    if (diffKind && m_gutterW > 0) {
+    const bool gutter = diffKind && !m_split; // side by side, only the rows of the panes have one
+    if (gutter && m_gutterW > 0) {
         if (gbg.isValid())
             p.fillRect(QRect(0, y, m_gutterW, h), gbg);
         p.setFont(m_mono);
@@ -608,9 +749,9 @@ void DiffView::paintLine(QPainter& p, int i, int y, int sx, const Pos* s0, const
 
     const QFont& f = fontFor(L.kind);
     const QFontMetricsF fm(f);
-    const qreal x = originX(i) - (scrollsH(L.kind) ? sx : 0);
+    const qreal x = originX(i) - (scrollsH(i) ? sx : 0);
     p.save();
-    if (diffKind)
+    if (gutter)
         p.setClipRect(QRect(m_gutterW, y, w - m_gutterW, h));
 
     if (s0 && i >= s0->line && i <= s1->line) {
@@ -755,6 +896,99 @@ void DiffView::paintLine(QPainter& p, int i, int y, int sx, const Pos* s0, const
     p.restore();
 }
 
+// A side-by-side row: the old version's cell in the left pane, the new version's in the right one.
+void DiffView::paintSplitRow(QPainter& p, int i, int y, int sx, const Pos* s0, const Pos* s1)
+{
+    paintCell(p, i, 0, y, sx, s0, s1);
+    paintCell(p, i, 1, y, sx, s0, s1);
+    p.setPen(Theme::current().border);
+    p.drawLine(paneW(), y, paneW(), y + m_monoH);
+}
+
+void DiffView::paintCell(QPainter& p, int i, int side, int y, int sx, const Pos* s0, const Pos* s1)
+{
+    const Theme& t = Theme::current();
+    const DiffLine& L = m_lines[size_t(i)];
+    const quint8 kind = side ? L.kind2 : L.kind;
+    const QString& text = textOf(L, side);
+    const QVector<TextRange>& marks = side ? L.marks2 : L.marks;
+    const int h = m_monoH;
+    const int x0 = side ? paneW() + 1 : 0;
+    const int w = (side ? viewport()->width() : paneW()) - x0;
+
+    QColor bg, gbg, mark;
+    switch (kind) {
+    case LkAdd:
+        bg = t.addBg;
+        gbg = t.addGutter;
+        mark = mix(t.addGutter, t.addFg, t.dark ? 0.30 : 0.22);
+        break;
+    case LkDel:
+        bg = t.delBg;
+        gbg = t.delGutter;
+        mark = mix(t.delGutter, t.delFg, t.dark ? 0.30 : 0.22);
+        break;
+    case LkGap: bg = gbg = mix(t.base, t.dim, t.dark ? 0.10 : 0.07); break;
+    default: break;
+    }
+    if (bg.isValid())
+        p.fillRect(QRect(x0, y, w, h), bg);
+    if (gbg.isValid())
+        p.fillRect(QRect(x0, y, m_numW, h), gbg);
+    const int no = side ? L.newNo : L.oldNo;
+    p.setFont(m_mono);
+    p.setPen(t.gutterFg);
+    if (no > 0)
+        p.drawText(QRect(x0, y, m_numW - 8, h), Qt::AlignRight | Qt::AlignVCenter, QString::number(no));
+    p.setPen(t.border);
+    p.drawLine(x0 + m_numW - 1, y, x0 + m_numW - 1, y + h);
+    if (kind == LkGap)
+        return;
+
+    const QFontMetricsF fm(m_mono);
+    const qreal x = originX(i, side) - sx;
+    p.save();
+    p.setClipRect(QRect(x0 + m_numW, y, w - m_numW, h));
+    for (const TextRange& r : marks) {
+        const qreal a = x + colX(i, r.start, side), b = x + colX(i, r.start + r.len, side);
+        p.fillRect(QRectF(a, y, b - a, h), mark);
+    }
+    if (s0 && side == m_selSide && i >= s0->line && i <= s1->line) {
+        const int c0 = i == s0->line ? s0->col : 0;
+        const int c1 = i == s1->line ? s1->col : int(text.size());
+        const qreal a = x + colX(i, c0, side);
+        qreal b = x + colX(i, c1, side);
+        if (i != s1->line)
+            b += fm.horizontalAdvance(QLatin1Char(' '));
+        if (b > a)
+            p.fillRect(QRectF(a, y, b - a, h), t.textSel);
+    }
+    const qreal baseline = y + (h - fm.height()) / 2 + fm.ascent();
+    p.setFont(m_mono);
+    p.setPen(t.text);
+    drawMono(p, QPointF(x, baseline), text);
+
+    // search hits on top: their background, then their text at full contrast
+    const auto [h0, h1] = hitsOn(i);
+    if (h0 < h1) {
+        const qreal hh = std::min<qreal>(h - 2, std::round(fm.height() + 2));
+        const qreal top = y + std::round((h - hh) / 2);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        for (int k = h0; k < h1; ++k) {
+            const Hit& hit = m_hits[size_t(k)];
+            if (hit.side != side)
+                continue;
+            const qreal a = x + colX(i, hit.col, side), b = x + colX(i, hit.col + hit.len, side);
+            p.setPen(Qt::NoPen);
+            p.setBrush(k == m_curHit ? t.matchCur : t.matchBg);
+            p.drawRoundedRect(QRectF(a, top, b - a, hh), 2, 2);
+            p.setPen(t.text);
+            drawMono(p, QPointF(a, baseline), text.mid(hit.col, hit.len));
+        }
+    }
+    p.restore();
+}
+
 void DiffView::paintEvent(QPaintEvent* e)
 {
     QPainter p(viewport());
@@ -805,11 +1039,13 @@ void DiffView::paintEvent(QPaintEvent* e)
 
 // ---------------------------------------------------------------- interaction
 
-DiffView::Pos DiffView::posAt(const QPoint& vp) const
+DiffView::Pos DiffView::posAt(const QPoint& vp, int side) const
 {
     Pos r;
     if (m_lines.empty())
         return r;
+    if (side < 0)
+        side = sideAtX(vp.x());
     const int sy = verticalScrollBar()->value(), sx = horizontalScrollBar()->value();
     const int docY = vp.y() + sy;
     r.line = lineAtY(docY);
@@ -819,12 +1055,11 @@ DiffView::Pos DiffView::posAt(const QPoint& vp) const
     }
     if (docY >= m_tops[m_lines.size()]) {
         r.line = int(m_lines.size()) - 1;
-        r.col = int(m_lines.back().text.size());
+        r.col = int(textOf(m_lines.back(), side).size());
         return r;
     }
-    const DiffLine& L = m_lines[size_t(r.line)];
-    const qreal x = vp.x() + (scrollsH(L.kind) ? sx : 0) - originX(r.line);
-    r.col = colAt(r.line, x, true);
+    const qreal x = vp.x() + (scrollsH(r.line) ? sx : 0) - originX(r.line, side);
+    r.col = colAt(r.line, x, true, side);
     return r;
 }
 
@@ -840,7 +1075,7 @@ int DiffView::linkAt(const QPoint& vp, int* lineOut) const
     const DiffLine& L = m_lines[size_t(i)];
     if (L.spans.isEmpty())
         return -1;
-    const qreal x = vp.x() + (scrollsH(L.kind) ? sx : 0) - originX(i);
+    const qreal x = vp.x() + (scrollsH(i) ? sx : 0) - originX(i);
     if (x < 0)
         return -1;
     const int col = colAt(i, x, false);
@@ -880,18 +1115,20 @@ QString DiffView::selectedText() const
     Pos a, b;
     if (!selection(a, b))
         return {};
-    QString out;
+    QStringList out;
     for (int i = a.line; i <= b.line && i < int(m_lines.size()); ++i) {
         const DiffLine& L = m_lines[size_t(i)];
+        if (L.split && (m_selSide ? L.kind2 : L.kind) == LkGap) // no line there: nothing to copy
+            continue;
+        const QString& text = textOf(L, m_selSide);
         const int c0 = i == a.line ? a.col : 0;
-        const int c1 = i == b.line ? b.col : int(L.text.size());
+        const int c1 = i == b.line ? b.col : int(text.size());
+        QString line;
         if (L.kind == LkField && c0 == 0 && !L.label.isEmpty())
-            out += L.label + QStringLiteral(": ");
-        out += L.text.mid(c0, c1 - c0);
-        if (i != b.line)
-            out += QLatin1Char('\n');
+            line += L.label + QStringLiteral(": ");
+        out << line + text.mid(c0, c1 - c0);
     }
-    return out;
+    return out.join(QLatin1Char('\n'));
 }
 
 void DiffView::selectAll()
@@ -899,7 +1136,7 @@ void DiffView::selectAll()
     if (m_lines.empty())
         return;
     m_anchor = {0, 0};
-    m_caret = {int(m_lines.size()) - 1, int(m_lines.back().text.size())};
+    m_caret = {int(m_lines.size()) - 1, int(textOf(m_lines.back(), m_selSide).size())};
     viewport()->update();
 }
 
@@ -918,8 +1155,11 @@ void DiffView::mousePressEvent(QMouseEvent* e)
     }
     const QPoint pt = e->position().toPoint();
     m_pressLink = linkAt(pt);
-    const Pos pp = posAt(pt);
-    if ((e->modifiers() & Qt::ShiftModifier) && m_anchor.line >= 0)
+    const bool extend = (e->modifiers() & Qt::ShiftModifier) && m_anchor.line >= 0;
+    if (!extend)
+        m_selSide = sideAtX(pt.x()); // side by side, a selection stays in the pane it began in
+    const Pos pp = posAt(pt, m_selSide);
+    if (extend)
         m_caret = pp;
     else
         m_anchor = m_caret = pp;
@@ -933,7 +1173,7 @@ void DiffView::mouseMoveEvent(QMouseEvent* e)
     const QPoint pt = e->position().toPoint();
     m_lastMouse = pt;
     if (m_selecting && (e->buttons() & Qt::LeftButton)) {
-        m_caret = posAt(pt);
+        m_caret = posAt(pt, m_selSide);
         if (pt.y() < 0 || pt.y() > viewport()->height())
             m_autoScroll.start();
         else
@@ -969,10 +1209,13 @@ void DiffView::mouseDoubleClickEvent(QMouseEvent* e)
 {
     if (e->button() != Qt::LeftButton)
         return;
-    const Pos pp = posAt(e->position().toPoint());
+    const QPoint pt = e->position().toPoint();
+    const int side = sideAtX(pt.x());
+    const Pos pp = posAt(pt, side);
     if (pp.line < 0)
         return;
-    const QString& s = m_lines[size_t(pp.line)].text;
+    m_selSide = side;
+    const QString& s = textOf(m_lines[size_t(pp.line)], side);
     auto word = [](QChar c) { return c.isLetterOrNumber() || c == u'_'; };
     int a = std::min(pp.col, int(s.size())), b = a;
     if (a < s.size() && !word(s.at(a)) && a > 0 && word(s.at(a - 1)))
@@ -1011,7 +1254,7 @@ void DiffView::autoScrollStep()
         return;
     }
     verticalScrollBar()->setValue(verticalScrollBar()->value() + dy);
-    m_caret = posAt(m_lastMouse);
+    m_caret = posAt(m_lastMouse, m_selSide);
     viewport()->update();
 }
 
