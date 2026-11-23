@@ -11,9 +11,13 @@
 #include <QProcess>
 #include <QTimer>
 
+class BlobLoader;
+struct BlobPair;
 class CommitView;
 class CommitDelegate;
 class DiffView;
+class ImageDiffView;
+class QStackedWidget;
 class ElideLabel;
 class FileList;
 class FontDialog;
@@ -145,6 +149,18 @@ private:
     void rebuildDocument();
     void onLinkActivated(const QString& link);
     void onFileActivated(int row);
+    // The text diff of the file in row `row` of the file list.
+    void showFileText(int row);
+
+    // ---- pictures / hex dump of a file (the detail pane shows them instead of the text diff)
+    static bool isImagePath(const QString& path);
+    // Shows both versions of `f` (a file of the shown diff); `force`: read again if already shown.
+    void showBlobDiff(const FileEntry& f, bool force = false);
+    void onBlobsLoaded(int generation, const BlobPair& pair);
+    // Back to the text diff (no-op when it shows).
+    void showTextDiff();
+    bool blobShown() const;
+    ImageDiffView* imageView();
     void selectRow(int row, bool center = true);
     bool selectHash(const QByteArray& hash);
     void navigateHistory(int delta);
@@ -256,6 +272,14 @@ private:
     DiffView* m_diff = nullptr;
     FileList* m_files = nullptr;
     DiffLoader* m_loader = nullptr;
+    // the detail pane: the text diff (with its bar), or the pictures of one file
+    QStackedWidget* m_diffStack = nullptr;
+    QWidget* m_textPage = nullptr;
+    ImageDiffView* m_imageDiff = nullptr; // created when first needed
+    BlobLoader* m_blobs = nullptr;
+    int m_blobGen = 0;
+    QString m_blobCtx;  // blobContext() of the diff the shown file belongs to
+    QString m_blobPath; // that file
     QSplitter* m_vsplit = nullptr;
     QSplitter* m_hsplit = nullptr;
 

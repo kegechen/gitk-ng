@@ -17,6 +17,9 @@ add_library(gitk-core STATIC
     src/DiffDoc.cpp        src/DiffDoc.h
     src/DiffView.cpp       src/DiffView.h
     src/DiffLoader.cpp     src/DiffLoader.h
+    src/BlobLoader.cpp     src/BlobLoader.h
+    src/HexDiff.cpp        src/HexDiff.h
+    src/ImageDiff.cpp      src/ImageDiff.h
     src/FileList.cpp       src/FileList.h
     src/FontDialog.cpp     src/FontDialog.h
     src/MainWindow.cpp     src/MainWindow.h

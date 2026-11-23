@@ -1,10 +1,12 @@
 #include "MainWindow.h"
 
+#include "BlobLoader.h"
 #include "CommitView.h"
 #include "DiffView.h"
 #include "FileList.h"
 #include "FontDialog.h"
 #include "Git.h"
+#include "ImageDiff.h"
 #include "LogLoader.h"
 #include "PickerPopup.h"
 #include "Theme.h"
@@ -30,6 +32,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QImageReader>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -45,6 +48,7 @@
 #include <QSettings>
 #include <QShortcut>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyleHints>
 #include <QTextStream>
@@ -709,19 +713,22 @@ void MainWindow::buildUi()
     m_list->viewport()->installEventFilter(this);
     traceMark("ui_list");
 
-    // diff pane
-    auto* diffPane = new QWidget(central);
-    auto* dl = new QVBoxLayout(diffPane);
+    // diff pane: the text diff with its bar, or (in its place) the pictures of a file
+    m_diffStack = new QStackedWidget(central);
+    QWidget* diffPane = m_diffStack;
+    m_textPage = new QWidget(m_diffStack);
+    auto* dl = new QVBoxLayout(m_textPage);
     dl->setContentsMargins(0, 0, 0, 0);
     dl->setSpacing(0);
     dl->addWidget(buildDiffBar());
     traceMark("ui_diffbar");
-    m_diff = new DiffView(diffPane);
+    m_diff = new DiffView(m_textPage);
     dl->addWidget(m_diff, 1);
+    m_diffStack->addWidget(m_textPage);
     connect(m_diff, &DiffView::linkActivated, this, &MainWindow::onLinkActivated);
     connect(m_diff, &DiffView::hitsChanged, this, &MainWindow::updateMatchLabel);
     connect(m_diff, &DiffView::currentFileChanged, this, [this](int f) {
-        if (m_files && m_fileOnly.isEmpty())
+        if (m_files && m_fileOnly.isEmpty() && !blobShown()) // (hidden while a picture is shown)
             m_files->setCurrentFile(f);
     });
     m_diff->viewport()->installEventFilter(this);
@@ -1296,6 +1303,8 @@ void MainWindow::zoomChanged(int before)
     m_list->verticalHeader()->setDefaultSectionSize(m_delegate->rowHeight());
     m_list->viewport()->update();
     m_diff->refreshMetrics();
+    if (m_imageDiff)
+        m_imageDiff->refreshMetrics();
     m_files->refreshMetrics();
     fitSearchWidth(m_search);
     updateWindowTitle(); // re-measures the branch chip
@@ -1991,8 +2000,10 @@ bool MainWindow::eventFilter(QObject* o, QEvent* e)
         auto* ke = static_cast<QKeyEvent*>(e);
         m_userMoved = true;
         if (ke->key() == Qt::Key_Space || ke->key() == Qt::Key_Backspace) {
-            const bool up = ke->key() == Qt::Key_Backspace || (ke->modifiers() & Qt::ShiftModifier);
-            m_diff->verticalScrollBar()->triggerAction(up ? QAbstractSlider::SliderPageStepSub : QAbstractSlider::SliderPageStepAdd);
+            if (!blobShown()) { // (the text diff is hidden behind a picture: nothing to page through)
+                const bool up = ke->key() == Qt::Key_Backspace || (ke->modifiers() & Qt::ShiftModifier);
+                m_diff->verticalScrollBar()->triggerAction(up ? QAbstractSlider::SliderPageStepSub : QAbstractSlider::SliderPageStepAdd);
+            }
             return true;
         }
         if (ke->matches(QKeySequence::Copy)) {
@@ -2119,6 +2130,13 @@ DiffRequest MainWindow::requestForRow(int row) const
     return r;
 }
 
+// What the two versions of a file in a diff depend on: the versions compared (not the path,
+// the context lines or -w).
+static QString blobContext(const DiffRequest& r)
+{
+    return QStringLiteral("%1 %2 %3").arg(int(r.kind)).arg(QString::fromLatin1(r.hash), QString::fromLatin1(r.base));
+}
+
 void MainWindow::requestDiffForCurrent()
 {
     const int row = currentRow();
@@ -2126,6 +2144,8 @@ void MainWindow::requestDiffForCurrent()
         return;
     const DiffRequest r = requestForRow(row);
     const QString key = r.key();
+    if (blobShown() && blobContext(r) != m_blobCtx) // another commit: its text diff
+        showTextDiff();
     m_curReq = r;
     m_curKey = key;
     if (key == m_shownKey) {
@@ -2154,6 +2174,7 @@ void MainWindow::showRangeDiff(const QByteArray& base, const QByteArray& hash)
     r.ignoreWs = m_ignoreWs;
     m_fileOnly.clear();
     m_keepFileList = false;
+    showTextDiff();
     m_curReq = r;
     m_curKey = r.key();
     m_loader->request(r);
@@ -2165,6 +2186,8 @@ void MainWindow::onDiffLoaded(const DiffResultPtr& r)
         return;
     m_shownKey = m_curKey;
     m_shownResult = r;
+    if (blobShown() && blobContext(r->req) != m_blobCtx) // a picture of some other diff
+        showTextDiff();
     if (!r->error.isEmpty()) {
         m_diff->setMessage(QStringLiteral("无法加载差异\n\n") + r->error);
         if (!m_keepFileList)
@@ -2196,6 +2219,20 @@ void MainWindow::onDiffLoaded(const DiffResultPtr& r)
         m_diff->scrollToFile(0);
     }
     updateDiffBar(r.get());
+
+    // the local changes read again (the work tree changed): so is the picture shown of one
+    if (blobShown() && blobContext(r->req) == m_blobCtx &&
+        (r->req.kind == DiffRequest::Unstaged || r->req.kind == DiffRequest::Staged)) {
+        const auto it = std::find_if(r->diff.files.begin(), r->diff.files.end(), [this](const FileEntry& f) { return f.path == m_blobPath; });
+        if (it != r->diff.files.end()) {
+            // the list was filled again: the file shown stays the current one
+            for (int i = 0; i < m_files->fileModel()->count(); ++i)
+                if (m_files->fileModel()->at(i).path == m_blobPath)
+                    m_files->setCurrentFile(i);
+            showBlobDiff(*it, true);
+        } else if (r->req.path.isEmpty())
+            showTextDiff(); // no longer changed
+    }
 
     // prefetch the neighbours so arrow-key browsing is instant
     if (r->req.kind == DiffRequest::Commit && !singleFile) {
@@ -2507,6 +2544,20 @@ int MainWindow::buildDocument(const DiffResult& r, std::vector<DiffLine>& out, Q
     const int off = int(out.size());
     out.reserve(out.size() + r.diff.lines.size());
     out.insert(out.end(), r.diff.lines.begin(), r.diff.lines.end());
+    // the note of a binary file links to its pictures (or to its hex dump)
+    for (size_t i = size_t(off); i < out.size(); ++i) {
+        DiffLine& l = out[i];
+        if (l.kind != LkMeta || l.file < 0 || size_t(l.file) >= r.diff.files.size() || !l.spans.isEmpty())
+            continue;
+        const FileEntry& f = r.diff.files[size_t(l.file)];
+        if (!f.binary || !l.text.startsWith(QStringLiteral("二进制文件")))
+            continue;
+        const QString text = isImagePath(f.path) ? QStringLiteral("查看图片对比") : QStringLiteral("查看十六进制对比");
+        l.text += QStringLiteral("    ");
+        l.spans.push_back({int(l.text.size()), int(text.size()), SsLink, addLink(QStringLiteral("blob:") + QString::number(l.file))});
+        l.text += text;
+        l.cols = visualColumns(l.text);
+    }
     return off;
 }
 
@@ -2530,6 +2581,15 @@ void MainWindow::onLinkActivated(const QString& link)
     } else if (link == QLatin1String("refs:")) {
         m_refsExpanded = !m_refsExpanded;
         rebuildDocument();
+    } else if (link.startsWith(QLatin1String("blob:"))) {
+        const int i = link.mid(5).toInt();
+        if (m_shownResult && i >= 0 && size_t(i) < m_shownResult->diff.files.size()) {
+            const FileEntry f = m_shownResult->diff.files[size_t(i)];
+            for (int row = 0; row < m_files->fileModel()->count(); ++row)
+                if (m_files->fileModel()->at(row).path == f.path)
+                    m_files->setCurrentFile(row);
+            showBlobDiff(f);
+        }
     }
 }
 
@@ -2561,6 +2621,18 @@ void MainWindow::onFileActivated(int row)
     if (row < 0 || row >= m_files->fileModel()->count())
         return;
     const FileEntry f = m_files->fileModel()->at(row);
+    if (isImagePath(f.path) || f.binary) // the pictures, or the hex dump of what has no text diff
+        showBlobDiff(f);
+    else
+        showFileText(row);
+}
+
+void MainWindow::showFileText(int row)
+{
+    showTextDiff();
+    if (row < 0 || row >= m_files->fileModel()->count())
+        return;
+    const FileEntry f = m_files->fileModel()->at(row);
     if (m_fileOnly.isEmpty()) {
         if (f.line >= 0) {
             m_diff->scrollToFile(row);
@@ -2584,6 +2656,133 @@ void MainWindow::onFileActivated(int row)
         m_keepFileList = true;
     }
     requestDiffForCurrent();
+}
+
+// ---------------------------------------------------------------- pictures / hex dump
+
+// By the suffix: the formats the image plugins at hand read (PNG, JPEG, GIF, BMP, ICO, SVG, ...).
+bool MainWindow::isImagePath(const QString& path)
+{
+    static const QSet<QString> suffixes = [] {
+        QSet<QString> s;
+        for (const QByteArray& f : QImageReader::supportedImageFormats())
+            s.insert(QString::fromLatin1(f).toLower());
+        return s;
+    }();
+    const qsizetype dot = path.lastIndexOf(QLatin1Char('.'));
+    if (dot <= path.lastIndexOf(QLatin1Char('/')) + 1) // no suffix ("Makefile", ".gitignore")
+        return false;
+    return suffixes.contains(path.mid(dot + 1).toLower());
+}
+
+bool MainWindow::blobShown() const
+{
+    return m_imageDiff && m_diffStack->currentWidget() == m_imageDiff;
+}
+
+ImageDiffView* MainWindow::imageView()
+{
+    if (!m_imageDiff) {
+        m_blobs = new BlobLoader(m_dir, this);
+        connect(m_blobs, &BlobLoader::loaded, this, &MainWindow::onBlobsLoaded);
+        m_imageDiff = new ImageDiffView(ImageDiffView::Embedded, m_diffStack);
+        m_diffStack->addWidget(m_imageDiff);
+        // the mouse side buttons (back / forward) work over it as over the text diff
+        m_imageDiff->installEventFilter(this);
+        for (QWidget* w : m_imageDiff->findChildren<QWidget*>())
+            w->installEventFilter(this);
+        connect(m_imageDiff, &ImageDiffView::closeRequested, this, [this] {
+            const QString path = m_blobPath;
+            for (int row = 0; row < m_files->fileModel()->count(); ++row) {
+                if (m_files->fileModel()->at(row).path == path) {
+                    m_files->setCurrentFile(row);
+                    showFileText(row);
+                    return;
+                }
+            }
+            showTextDiff();
+        });
+    }
+    return m_imageDiff;
+}
+
+void MainWindow::showBlobDiff(const FileEntry& f, bool force)
+{
+    const DiffResultPtr r = m_shownResult;
+    if (!r || !r->error.isEmpty())
+        return;
+    const DiffRequest& q = r->req;
+    const QString ctx = blobContext(q);
+    if (ctx != blobContext(m_curReq)) // the list is still that of the diff before the one asked for
+        return;
+    if (!force && blobShown() && ctx == m_blobCtx && f.path == m_blobPath)
+        return; // already shown (a click both makes the file current and clicks it)
+
+    // the two versions; an added file has no old one, a deleted file no new one
+    const bool added = f.status == u'A', deleted = f.status == u'D';
+    const QString oldPath = f.oldPath.isEmpty() ? f.path : f.oldPath;
+    const QString renamed = oldPath != f.path ? QStringLiteral(" · ") + oldPath : QString();
+    const QString workFile = QDir(m_opts.repo.root).filePath(f.path);
+    auto at = [](const QByteArray& rev, const QString& path) { return QString::fromLatin1(rev) + QLatin1Char(':') + path; };
+    BlobSource a, b;
+    switch (q.kind) {
+    case DiffRequest::Commit: {
+        const QByteArray hash = r->meta.hash.isEmpty() ? q.hash : r->meta.hash;
+        const QList<QByteArray>& parents = r->meta.parents;
+        if (!added && !parents.isEmpty()) // a root commit has none
+            a = BlobSource::git(at(parents[0], oldPath),
+                                (parents.size() > 1 ? QStringLiteral("第一父提交 ") : QStringLiteral("父提交 ")) + shortHash(parents[0]) + renamed);
+        if (!deleted)
+            b = BlobSource::git(at(hash, f.path), QStringLiteral("提交 ") + shortHash(hash));
+        break;
+    }
+    case DiffRequest::Unstaged:
+        if (!added)
+            a = BlobSource::git(QLatin1Char(':') + oldPath, QStringLiteral("索引") + renamed);
+        if (!deleted)
+            b = BlobSource::file(workFile, QStringLiteral("工作区"));
+        break;
+    case DiffRequest::Staged:
+        if (!added)
+            a = BlobSource::git(QStringLiteral("HEAD:") + oldPath, QStringLiteral("HEAD") + renamed);
+        if (!deleted)
+            b = BlobSource::git(QLatin1Char(':') + f.path, QStringLiteral("索引"));
+        break;
+    case DiffRequest::Range:
+        if (!added)
+            a = BlobSource::git(at(q.base, oldPath), shortHash(q.base) + renamed);
+        if (!deleted)
+            b = q.hash.isEmpty() ? BlobSource::file(workFile, QStringLiteral("工作区"))
+                                 : BlobSource::git(at(q.hash, f.path), shortHash(q.hash));
+        break;
+    }
+
+    ImageDiffView* v = imageView();
+    const bool reload = force && blobShown() && v->isLoaded() && v->path() == f.path;
+    m_blobCtx = ctx;
+    m_blobPath = f.path;
+    if (!reload) // a refresh keeps the pictures until the new ones are there
+        v->showLoading(f.path);
+    m_diffStack->setCurrentWidget(v);
+    m_blobGen = m_blobs->load(a, b);
+}
+
+void MainWindow::onBlobsLoaded(int generation, const BlobPair& pair)
+{
+    if (generation != m_blobGen || !blobShown())
+        return;
+    m_imageDiff->setContent(m_blobPath, pair);
+}
+
+void MainWindow::showTextDiff()
+{
+    if (!blobShown())
+        return;
+    m_blobs->cancel();
+    m_blobCtx.clear();
+    m_blobPath.clear();
+    m_diffStack->setCurrentWidget(m_textPage);
+    m_imageDiff->showLoading(QString()); // lets go of the pictures
 }
 
 // ---------------------------------------------------------------- search
@@ -2714,6 +2913,7 @@ void MainWindow::findNext(bool forward)
         updateMatchLabel();
         return;
     }
+    showTextDiff(); // the occurrences are in the text diff, not in a picture
     const int cur = currentRow();
     const bool inMatch = cur >= 0 && m_model->isMatch(cur) && shownIsCurrent();
     if (inMatch && m_diff->stepHit(forward))

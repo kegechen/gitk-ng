@@ -10,9 +10,15 @@ gitk-ng itself is released under the [MIT License](LICENSE). The binary packages
 - Source code: <https://download.qt.io/archive/qt/6.5/6.5.3/single/>
 - Website: <https://www.qt.io/>
 
-Qt is linked dynamically: the `Qt6*.dll` files and the `platforms/` plugin folder next to
-`gg.exe` are unmodified Qt 6.5.3 binaries and can be replaced with your own build of the same
-Qt version.
+Qt is linked dynamically: the `Qt6*.dll` files and the `platforms/` and `imageformats/` plugin
+folders next to `gg.exe` are unmodified Qt 6.5.3 binaries and can be replaced with your own build
+of the same Qt version.
+
+The image plugins shipped in `imageformats/` are `qgif`, `qico`, `qjpeg` and `qsvg` (PNG and BMP
+are built into Qt). The JPEG plugin (`qjpeg.dll`) contains libjpeg-turbo (IJG License, BSD-3-Clause,
+zlib License; the license text is in [licenses/libjpeg-turbo.txt](licenses/libjpeg-turbo.txt),
+the IJG license in its README.ijg at <https://github.com/libjpeg-turbo/libjpeg-turbo>):
+this software is based in part on the work of the Independent JPEG Group.
 
 ## Microsoft Visual C++ runtime
 

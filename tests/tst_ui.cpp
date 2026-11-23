@@ -4,11 +4,14 @@
 //
 // The git fixture is built from scratch in a temporary directory with `git fast-import`.
 
+#include "BlobLoader.h"
 #include "BranchPopup.h"
 #include "CommitView.h"
 #include "DiffView.h"
 #include "FileList.h"
 #include "FontDialog.h"
+#include "HexDiff.h"
+#include "ImageDiff.h"
 #include "MainWindow.h"
 #include "PickerPopup.h"
 #include "Theme.h"
@@ -16,6 +19,7 @@
 
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCompleter>
@@ -41,7 +45,9 @@
 #include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
+#include <QSignalSpy>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStyleFactory>
 #include <QTemporaryDir>
 #include <QTest>
@@ -102,6 +108,30 @@ void shot(QWidget* w, const QString& name)
     const QString path = outDir() + QLatin1Char('/') + name + QStringLiteral(".png");
     if (!w->grab().save(path))
         qWarning("could not save %s", qPrintable(path));
+}
+
+// A w x h picture in `bg` with filled squares, as PNG bytes.
+QByteArray pngOf(int w, int h, const QColor& bg, const QVector<std::pair<QRect, QColor>>& squares = {})
+{
+    QImage img(w, h, QImage::Format_RGB32);
+    img.fill(bg);
+    {
+        QPainter p(&img);
+        for (const auto& [r, c] : squares)
+            p.fillRect(r, c);
+    }
+    QByteArray out;
+    QBuffer buf(&out);
+    buf.open(QIODevice::WriteOnly);
+    img.save(&buf, "PNG");
+    return out;
+}
+
+void writeFile(const QString& path, const QByteArray& data)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly) || f.write(data) != data.size())
+        qWarning("could not write %s", qPrintable(path));
 }
 
 } // namespace
@@ -1547,6 +1577,233 @@ private slots:
         // a face that is not installed (settings from another machine): the default
         Theme::setFontChoice(QStringLiteral("No Such Font 4711"), QStringLiteral("No Such Mono 4711"));
         QVERIFY(Theme::uiChoice().isEmpty() && Theme::monoChoice().isEmpty());
+    }
+
+    // Image files: clicking one shows the two pictures (scaled to fit) instead of the text diff;
+    // a hex dump can be switched to; the comparison window zooms and follows; another commit
+    // brings the text diff back. A binary non-image file links to its hex dump.
+    void imageDiff()
+    {
+        const QString repo = g_tmp->path() + QStringLiteral("/images");
+        QDir().mkpath(repo);
+        git(repo, {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")});
+        git(repo, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("tester")});
+        git(repo, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("tester@example.com")});
+        auto commit = [&](const QString& msg) {
+            git(repo, {QStringLiteral("add"), QStringLiteral("-A")});
+            git(repo, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("-m"), msg});
+            return git(repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+        };
+        const QColor red(220, 40, 40), blue(30, 60, 200), green(20, 160, 60), yellow(240, 220, 0);
+        QByteArray bin(64, '\0');
+        for (int i = 0; i < bin.size(); ++i)
+            bin[i] = char(i);
+        writeFile(repo + QStringLiteral("/pic.png"), pngOf(64, 48, red, {{QRect(5, 5, 10, 10), blue}}));
+        writeFile(repo + QStringLiteral("/data.bin"), bin);
+        writeFile(repo + QStringLiteral("/notes.txt"), "hello\n");
+        const QByteArray first = commit(QStringLiteral("图片：初版"));
+        // a 10 x 10 square more; 3 bytes changed; a large picture added
+        writeFile(repo + QStringLiteral("/pic.png"), pngOf(64, 48, red, {{QRect(5, 5, 10, 10), blue}, {QRect(40, 20, 10, 10), green}}));
+        bin[10] = 'x';
+        bin[11] = 'y';
+        bin[40] = 'z';
+        writeFile(repo + QStringLiteral("/data.bin"), bin);
+        writeFile(repo + QStringLiteral("/big.png"), pngOf(2400, 1600, blue, {{QRect(200, 200, 800, 600), yellow}}));
+        writeFile(repo + QStringLiteral("/notes.txt"), "hello\nworld\n");
+        const QByteArray second = commit(QStringLiteral("图片：改一块，加大图"));
+        // not staged: a 4 x 4 square more
+        writeFile(repo + QStringLiteral("/pic.png"),
+                  pngOf(64, 48, red, {{QRect(5, 5, 10, 10), blue}, {QRect(40, 20, 10, 10), green}, {QRect(20, 30, 4, 4), yellow}}));
+
+        LaunchOptions opts;
+        opts.repo = RepoInfo::discover(repo);
+        QVERIFY(opts.repo.valid());
+        MainWindow* const fixture = w;
+        auto* rw = new MainWindow(opts);
+        w = rw; // the helpers work on w
+        const auto restore = qScopeGuard([&] {
+            w = fixture;
+            delete rw;
+        });
+        rw->resize(1500, 950);
+        rw->show();
+        QVERIFY(QTest::qWaitForWindowExposed(rw));
+        QVERIFY(QTest::qWaitFor([&] { return rw->m_logDone && rw->m_statusReady && rw->m_model->pseudoCount() > 0; }, 20000));
+        QVERIFY(MainWindow::isImagePath(QStringLiteral("a/b.PNG")) && MainWindow::isImagePath(QStringLiteral("x.jpg")));
+        QVERIFY(!MainWindow::isImagePath(QStringLiteral("data.bin")) && !MainWindow::isImagePath(QStringLiteral("dir.png/Makefile")));
+
+        auto fileRow = [&](const QString& path) {
+            for (int r = 0; r < rw->m_files->fileModel()->count(); ++r)
+                if (rw->m_files->fileModel()->at(r).path == path)
+                    return r;
+            return -1;
+        };
+        auto clickFile = [&](const QString& path) {
+            const int r = fileRow(path);
+            if (r < 0)
+                return false;
+            const QRect rect = rw->m_files->visualRect(rw->m_files->fileModel()->index(r));
+            QTest::mouseClick(rw->m_files->viewport(), Qt::LeftButton, {}, rect.center());
+            return true;
+        };
+        auto pictureShown = [&](const QString& path) {
+            return QTest::qWaitFor(
+                [&] { return rw->blobShown() && rw->m_imageDiff->isLoaded() && rw->m_imageDiff->path() == path; }, 15000);
+        };
+
+        // ---- a changed picture of a commit
+        QVERIFY(showCommit(second));
+        QVERIFY(clickFile(QStringLiteral("pic.png")));
+        QVERIFY(pictureShown(QStringLiteral("pic.png")));
+        ImageDiffView* v = rw->m_imageDiff;
+        QCOMPARE(rw->m_diffStack->currentWidget(), static_cast<QWidget*>(v));
+        QVERIFY(v->m_pair.oldSide.present && v->m_pair.newSide.present);
+        QCOMPARE(v->m_pair.oldSide.format, QStringLiteral("PNG"));
+        QCOMPARE(v->m_pair.newSide.image.size(), QSize(64, 48));
+        QCOMPARE(v->m_pair.diffPixels, qint64(100));
+        QCOMPARE(v->m_pair.oldSide.label, QStringLiteral("父提交 ") + QString::fromLatin1(first.left(10)));
+        QCOMPARE(v->m_compare->mode(), ImageCompare::Preview);
+        QVERIFY(qFuzzyCompare(v->m_compare->zoom(), ImageCompare::kPreviewMax)); // small: magnified, but only so much
+        QVERIFY(v->m_openBtn->isVisible() && !v->showsHex());
+        QVERIFY2(v->m_info->text().contains(QStringLiteral("100 个像素不同")), qPrintable(v->m_info->text()));
+        shot(rw, QStringLiteral("30_image_diff"));
+        v->m_markBtn->click();
+        QVERIFY(v->m_compare->m_mark);
+        shot(v, QStringLiteral("31_image_diff_marked"));
+
+        // the hex dump, and back
+        v->m_hexBtn->click();
+        QVERIFY(v->showsHex());
+        QVERIFY(v->m_hex->result().diffBytes > 0);
+        QVERIFY(!v->m_markBtn->isVisible());
+        shot(v, QStringLiteral("32_image_hex"));
+        v->m_imageBtn->click();
+        QVERIFY(!v->showsHex() && v->m_compare->isVisible());
+
+        // ---- the comparison window: zoom, pan, follow the detail pane, Esc
+        v->m_openBtn->click();
+        QPointer<ImageDiffView> win = v->m_window;
+        QVERIFY(win && win->isVisible());
+        QVERIFY(win->m_mode == ImageDiffView::Window && win->path() == QStringLiteral("pic.png"));
+        QCOMPARE(win->m_compare->mode(), ImageCompare::Viewer);
+        QVERIFY(win->m_compare->isFit());
+        QVERIFY(clickFile(QStringLiteral("big.png"))); // an added file
+        QVERIFY(pictureShown(QStringLiteral("big.png")));
+        QVERIFY(!v->m_pair.oldSide.present && v->m_pair.newSide.present);
+        QVERIFY(v->m_compare->zoom() < 1); // large: scaled down to fit the pane
+        QCOMPARE(win->path(), QStringLiteral("big.png")); // the window follows
+        ImageCompare* c = win->m_compare;
+        const qreal fit = c->zoom();
+        QVERIFY(fit < 1);
+        QWidget* vp = c->viewport();
+        const QPoint mid(vp->width() * 3 / 4, vp->height() / 2);
+        QWheelEvent wheel(QPointF(mid), vp->mapToGlobal(QPointF(mid)), QPoint(), QPoint(0, 120), Qt::NoButton, Qt::NoModifier,
+                          Qt::NoScrollPhase, false);
+        QApplication::sendEvent(vp, &wheel);
+        QVERIFY2(c->zoom() > fit && !c->isFit(), qPrintable(QString::number(c->zoom())));
+        QTest::mouseDClick(vp, Qt::LeftButton, {}, mid); // -> 100 %
+        QVERIFY(qFuzzyCompare(c->zoom(), 1.0));
+        QVERIFY(c->horizontalScrollBar()->maximum() > 0 && c->verticalScrollBar()->maximum() > 0);
+        const int sx = c->horizontalScrollBar()->value();
+        QTest::mousePress(vp, Qt::LeftButton, {}, mid);
+        QMouseEvent drag(QEvent::MouseMove, QPointF(mid - QPoint(60, 0)), vp->mapToGlobal(QPointF(mid - QPoint(60, 0))), Qt::NoButton,
+                         Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &drag);
+        QTest::mouseRelease(vp, Qt::LeftButton, {}, mid - QPoint(60, 0));
+        QCOMPARE(c->horizontalScrollBar()->value(), std::min(sx + 60, c->horizontalScrollBar()->maximum()));
+        shot(win, QStringLiteral("33_image_window_100"));
+        QTest::keyClick(c, Qt::Key_0); // fit again
+        QVERIFY(c->isFit());
+        shot(win, QStringLiteral("34_image_window_fit"));
+        QTest::keyClick(win, Qt::Key_Escape);
+        QVERIFY(QTest::qWaitFor([&] { return !win; }, 5000));
+
+        // ---- back to the text diff, at that file; a binary file links to its hex dump
+        QVERIFY(clickFile(QStringLiteral("pic.png")));
+        QVERIFY(pictureShown(QStringLiteral("pic.png")));
+        v->m_closeBtn->click();
+        QCOMPARE(rw->m_diffStack->currentWidget(), rw->m_textPage);
+        QCOMPARE(rw->m_files->currentIndex().row(), fileRow(QStringLiteral("pic.png")));
+        const int binIdx = fileRow(QStringLiteral("data.bin"));
+        const int picIdx = fileRow(QStringLiteral("pic.png"));
+        QVERIFY(diff()->m_links.contains(QStringLiteral("blob:%1").arg(picIdx)));
+        bool linked = false;
+        for (const DiffLine& l : diff()->m_lines)
+            linked |= l.file == binIdx && l.text.contains(QStringLiteral("查看十六进制对比"));
+        QVERIFY(linked);
+        shot(diff(), QStringLiteral("36_binary_links"));
+        QVERIFY(clickLink(QStringLiteral("blob:%1").arg(binIdx)));
+        QVERIFY(pictureShown(QStringLiteral("data.bin")));
+        QVERIFY(v->showsHex() && !v->m_canImages && !v->m_openBtn->isVisible());
+        QCOMPARE(v->m_hex->result().diffBytes, qint64(3));
+        QCOMPARE(rw->m_files->currentIndex().row(), binIdx);
+        shot(v, QStringLiteral("35_binary_hex"));
+        v->m_imageBtn->click(); // tells why there is no picture
+        QVERIFY2(v->m_message->text().contains(QStringLiteral("不是 Qt 能识别的图片")), qPrintable(v->m_message->text()));
+        // a binary file in the file list: its hex dump at once (no link to click)
+        QVERIFY(clickFile(QStringLiteral("notes.txt")));
+        QCOMPARE(rw->m_diffStack->currentWidget(), rw->m_textPage);
+        QVERIFY(clickFile(QStringLiteral("data.bin")));
+        QVERIFY(pictureShown(QStringLiteral("data.bin")));
+        QVERIFY(v->showsHex());
+
+        // ---- a text file brings the text diff back; so does another commit
+        QVERIFY(clickFile(QStringLiteral("pic.png")));
+        QVERIFY(pictureShown(QStringLiteral("pic.png")));
+        QVERIFY(clickFile(QStringLiteral("notes.txt")));
+        QCOMPARE(rw->m_diffStack->currentWidget(), rw->m_textPage);
+        QVERIFY(clickFile(QStringLiteral("pic.png")));
+        QVERIFY(pictureShown(QStringLiteral("pic.png")));
+        QVERIFY(showCommit(first));
+        QCOMPARE(rw->m_diffStack->currentWidget(), rw->m_textPage);
+        QVERIFY(clickFile(QStringLiteral("pic.png"))); // added in the root commit
+        QVERIFY(pictureShown(QStringLiteral("pic.png")));
+        QVERIFY(!v->m_pair.oldSide.present && v->m_pair.mask.isNull());
+
+        // ---- the changes not staged: index -> work tree
+        int unstaged = -1;
+        for (int r = 0; r < rw->m_model->pseudoCount(); ++r)
+            if (rw->m_model->at(r).flags & CfUnstaged)
+                unstaged = r;
+        QVERIFY(unstaged >= 0);
+        rw->selectRow(unstaged, false);
+        QVERIFY(QTest::qWaitFor(
+            [&] { return rw->m_shownResult && rw->m_shownKey == rw->m_curKey && rw->m_shownResult->req.kind == DiffRequest::Unstaged; },
+            15000));
+        QCOMPARE(rw->m_diffStack->currentWidget(), rw->m_textPage);
+        QVERIFY(clickFile(QStringLiteral("pic.png")));
+        QVERIFY(pictureShown(QStringLiteral("pic.png")));
+        QCOMPARE(v->m_pair.oldSide.label, QStringLiteral("索引"));
+        QCOMPARE(v->m_pair.newSide.label, QStringLiteral("工作区"));
+        QCOMPARE(v->m_pair.diffPixels, qint64(16));
+
+        // the work tree is checked again (the window is activated, a ref changed...) and the file
+        // did not change: the open window keeps its zoom, and the file stays the current one
+        v->m_openBtn->click();
+        QPointer<ImageDiffView> w2 = v->m_window;
+        QVERIFY(w2 && w2->isVisible());
+        w2->m_compare->setZoom(3);
+        QVERIFY(!w2->m_compare->isFit() && qFuzzyCompare(w2->m_compare->zoom(), 3.0));
+        QSignalSpy loaded(rw->m_blobs, &BlobLoader::loaded);
+        rw->m_shownKey.clear();
+        rw->requestDiffForCurrent();
+        QVERIFY(loaded.wait(15000));
+        QVERIFY(QTest::qWaitFor([&] { return rw->m_shownKey == rw->m_curKey; }, 5000));
+        QVERIFY(w2 && !w2->m_compare->isFit() && qFuzzyCompare(w2->m_compare->zoom(), 3.0));
+        QVERIFY(rw->blobShown() && rw->m_imageDiff->path() == QStringLiteral("pic.png"));
+        QCOMPARE(rw->m_files->currentIndex().row(), fileRow(QStringLiteral("pic.png")));
+        QTest::keyClick(w2, Qt::Key_Escape);
+        QVERIFY(QTest::qWaitFor([&] { return !w2; }, 5000));
+        // F3 with a picture shown goes back to the text diff (that is where the occurrences are)
+        QVERIFY(showCommit(second));
+        QVERIFY(clickFile(QStringLiteral("pic.png")));
+        QVERIFY(pictureShown(QStringLiteral("pic.png")));
+        rw->m_search->setText(QStringLiteral("大图"));
+        rw->runSearch();
+        QVERIFY(QTest::qWaitFor([&] { return rw->m_model->matchCount() > 0; }, 10000));
+        rw->findNext(true);
+        QVERIFY(!rw->blobShown());
+        rw->m_search->clear();
     }
 
     // The README screenshots: GITK_NG_README_REPO=<a repository made by tools/make_demo_repo.py>,

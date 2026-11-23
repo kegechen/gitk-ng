@@ -39,9 +39,16 @@ cmake --build "%BUILD%" || exit /b 1
 
 if not exist "%DIST%" mkdir "%DIST%"
 copy /y "%BUILD%\gg.exe" "%DIST%\" >nul || exit /b 1
+rem imageformats: the picture comparison of changed image files (GIF, ICO, JPEG, SVG; PNG and BMP
+rem are built in)
 "%QTDIR%\bin\windeployqt.exe" --release --no-translations --no-system-d3d-compiler --no-opengl-sw --no-compiler-runtime ^
-    --skip-plugin-types iconengines,imageformats,generic,networkinformation,tls,qmltooling,styles ^
+    --skip-plugin-types iconengines,generic,networkinformation,tls,qmltooling,styles ^
     "%DIST%\gg.exe" >nul || exit /b 1
+rem only the image plugins THIRD-PARTY-NOTICES.md names (a Qt with more of them, e.g. TIFF or WebP,
+rem would otherwise ship them with their licenses unmentioned)
+for %%f in ("%DIST%\imageformats\*.dll") do (
+    if /i not "%%~nxf"=="qgif.dll" if /i not "%%~nxf"=="qico.dll" if /i not "%%~nxf"=="qjpeg.dll" if /i not "%%~nxf"=="qsvg.dll" del "%%f"
+)
 rem the C++ runtime next to the exe (app-local): no VC++ redistributable needed
 for /d %%c in ("%VCToolsRedistDir%x64\Microsoft.VC*.CRT") do set "CRT=%%~c"
 for %%f in (msvcp140.dll msvcp140_1.dll msvcp140_2.dll vcruntime140.dll vcruntime140_1.dll) do (
