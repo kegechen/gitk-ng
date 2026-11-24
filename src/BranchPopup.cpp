@@ -566,6 +566,12 @@ void BranchPopup::requestPreview(const QModelIndex& index)
     emit previewRequested(b);
 }
 
+void BranchPopup::requestCompare(const BranchEntry& b, bool pickOther)
+{
+    close(); // deleted later: emitting afterwards is safe
+    emit compareRequested(b, pickOther);
+}
+
 void BranchPopup::openWorktree(const WorktreeEntry& wt)
 {
     if (wt.current) {
@@ -647,6 +653,14 @@ QMenu* BranchPopup::rowMenu(const QPoint& pos)
                                   [this, idx = QPersistentModelIndex(idx)] { requestPreview(idx); });
     pv->setObjectName(QStringLiteral("previewBranch"));
     pv->setEnabled(rowButtons(b).contains(RowButton::Preview));
+    // the branch is the old side, the other one the new side (as "与 HEAD 比较" of a commit)
+    QAction* cmpHere = menu->addAction(m_detached.isEmpty() ? QStringLiteral("与当前分支比较") : QStringLiteral("与当前 HEAD 比较"), this,
+                                       [this, b] { requestCompare(b, false); });
+    cmpHere->setObjectName(QStringLiteral("compareCurrent"));
+    cmpHere->setEnabled(!b.current); // itself
+    QAction* cmpOther = menu->addAction(QStringLiteral("与其他分支比较…"), this, [this, b] { requestCompare(b, true); });
+    cmpOther->setObjectName(QStringLiteral("compareOther"));
+    cmpOther->setEnabled(m_model->entries.size() > 1); // a lone branch has no other
     menu->addAction(QStringLiteral("复制分支名"), this, [b] { QGuiApplication::clipboard()->setText(b.name); });
     if (!b.remote) {
         menu->addSeparator();

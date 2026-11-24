@@ -890,6 +890,126 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return w->m_logDone && w->m_model->count() == all; }, 15000));
     }
 
+    // Branch comparison (HEAD is kid/3): the context menu of a branch compares it (old side) with
+    // the current branch, or with another one picked from a list. The detail pane shows the diff of
+    // the two tips, names the branches and counts the commits each has that the other lacks; the
+    // sides can be swapped, and "返回当前提交" leaves the comparison.
+    void branchCompare()
+    {
+        const QByteArray mainTip = git(m_work, {QStringLiteral("rev-parse"), QStringLiteral("main")});
+        const QByteArray kid3 = git(m_work, {QStringLiteral("rev-parse"), QStringLiteral("kid/3")});
+        QCOMPARE(git(m_work, {QStringLiteral("branch"), QStringLiteral("--show-current")}), QByteArray("kid/3"));
+        BranchPopup* p = openPopup();
+        QVERIFY(p);
+        // the context menu of a row, built but not popped up (see branchDelete)
+        auto menuOf = [&](const QString& name) {
+            const QModelIndex idx = popupRow(p, name);
+            if (!idx.isValid())
+                return std::unique_ptr<QMenu>();
+            p->m_list->scrollTo(idx);
+            return std::unique_ptr<QMenu>(p->rowMenu(p->m_list->visualRect(idx).center()));
+        };
+        auto action = [](const std::unique_ptr<QMenu>& m, const char* name) { return m ? m->findChild<QAction*>(QString::fromLatin1(name)) : nullptr; };
+        // the comparison shown: of these tips, with the header fully built
+        auto shownRange = [&](const QByteArray& base, const QByteArray& hash) {
+            return QTest::qWaitFor(
+                [&] {
+                    return w->m_shownResult && w->m_shownKey == w->m_curKey && w->m_shownResult->req.kind == DiffRequest::Range &&
+                           w->m_shownResult->req.base == base && w->m_shownResult->req.hash == hash && diff()->lineCount() > 0;
+                },
+                15000);
+        };
+
+        // the current branch is not compared with itself; the other entry is there
+        auto menu = menuOf(QStringLiteral("kid/3"));
+        QVERIFY(menu);
+        QVERIFY(action(menu, "compareCurrent") && !action(menu, "compareCurrent")->isEnabled());
+        QVERIFY(action(menu, "compareOther") && action(menu, "compareOther")->isEnabled());
+
+        // main (old) against the current branch kid/3 (new)
+        menu = menuOf(QStringLiteral("main"));
+        QAction* cur = action(menu, "compareCurrent");
+        QVERIFY(cur && cur->isEnabled());
+        QCOMPARE(cur->text(), QStringLiteral("与当前分支比较"));
+        menu->adjustSize();
+        shot(menu.get(), QStringLiteral("20_branch_compare_menu"));
+        cur->trigger();
+        menu.reset(); // before the popup (its parent) is deleted
+        QVERIFY(QTest::qWaitFor([&] { return !w->m_branchPopup; }, 5000));
+        QVERIFY(shownRange(mainTip, kid3));
+        QVERIFY(w->rangeNamed(w->m_shownResult->req));
+        QVERIFY2(w->m_diffTitle->text().contains(QStringLiteral("<b>main</b> → <b>kid/3</b>")), qPrintable(w->m_diffTitle->text()));
+        QVERIFY2(section(QStringLiteral("旧")).join(QLatin1Char(' ')).contains(QStringLiteral("main")), qPrintable(section(QStringLiteral("旧")).join(QLatin1Char('|'))));
+        QVERIFY2(section(QStringLiteral("新")).join(QLatin1Char(' ')).contains(QStringLiteral("kid/3")), qPrintable(section(QStringLiteral("新")).join(QLatin1Char('|'))));
+        QCOMPARE(diff()->m_lines.front().text, QStringLiteral("比较两个分支"));
+        QCOMPARE(w->m_files->fileModel()->count(), 2); // main.txt gone, k3.txt new
+        // what each side has that the other lacks: main's own commit, and kid/3's
+        QVERIFY(QTest::qWaitFor([&] { return !section(QStringLiteral("提交")).isEmpty(); }, 10000));
+        QCOMPARE(section(QStringLiteral("提交")).value(0), QStringLiteral("main 独有 1 个提交，kid/3 独有 1 个提交"));
+        QVERIFY(linkPoint(QStringLiteral("swap:")).x() >= 0 && linkPoint(QStringLiteral("back:")).x() >= 0);
+        shot(w, QStringLiteral("21_branch_compare"));
+
+        // swap the sides: no second query, the counts turn around too
+        QVERIFY(clickLink(QStringLiteral("swap:")));
+        QVERIFY(shownRange(kid3, mainTip));
+        QVERIFY(w->m_diffTitle->text().contains(QStringLiteral("<b>kid/3</b> → <b>main</b>")));
+        QVERIFY(QTest::qWaitFor([&] { return section(QStringLiteral("提交")).value(0) == QStringLiteral("kid/3 独有 1 个提交，main 独有 1 个提交"); }, 5000));
+
+        // back to the commit selected in the list
+        QVERIFY(clickLink(QStringLiteral("back:")));
+        QVERIFY(QTest::qWaitFor([&] { return w->m_shownResult && w->m_shownKey == w->m_curKey && w->m_shownResult->req.kind == DiffRequest::Commit; }, 10000));
+
+        // against a branch picked from a list: all others, the local ones first, not itself
+        p = openPopup();
+        QVERIFY(p);
+        menu = menuOf(QStringLiteral("kid/3"));
+        QAction* other = action(menu, "compareOther");
+        QVERIFY(other && other->isEnabled());
+        other->trigger();
+        menu.reset();
+        QVERIFY(QTest::qWaitFor([&] { return !w->m_branchPopup && w->m_picker && w->m_picker->isVisible(); }, 5000));
+        PickerPopup* pk = w->m_picker;
+        const QStringList texts = pickerTexts(pk);
+        QVERIFY2(!texts.contains(QStringLiteral("kid/3")) && texts.contains(QStringLiteral("main")) && texts.contains(QStringLiteral("origin/b/2")),
+                 qPrintable(texts.join(QLatin1Char('|'))));
+        QVERIFY(texts.indexOf(QStringLiteral("main")) < texts.indexOf(QStringLiteral("origin/b/2")));
+        QVERIFY(texts.value(0).startsWith(QStringLiteral("本地分支")));
+        QVERIFY(texts.filter(QStringLiteral("远程分支")).size() == 1);
+        shot(pk, QStringLiteral("22_branch_compare_picker"));
+        QTest::keyClicks(pk->m_filter, QStringLiteral("origin/b/2"));
+        QCOMPARE(pk->m_list->currentIndex().data().toString(), QStringLiteral("origin/b/2"));
+        QTest::keyClick(pk->m_filter, Qt::Key_Return);
+        QVERIFY(shownRange(kid3, m_base)); // origin/b/2 is BASE: kid/3 is one commit ahead of it
+        QVERIFY(w->m_diffTitle->text().contains(QStringLiteral("<b>kid/3</b> → <b>origin/b/2</b>")));
+        QCOMPARE(w->m_files->fileModel()->count(), 1); // k3.txt removed
+        QVERIFY(QTest::qWaitFor([&] { return section(QStringLiteral("提交")).value(0) == QStringLiteral("kid/3 独有 1 个提交，origin/b/2 独有 0 个提交"); }, 10000));
+
+        // two commits compared from the commit list are not branches: no names, no counts
+        w->showRangeDiff(m_base, kid3);
+        QVERIFY(shownRange(m_base, kid3));
+        QVERIFY(!w->rangeNamed(w->m_shownResult->req));
+        QCOMPARE(diff()->m_lines.front().text, QStringLiteral("比较两个版本"));
+        QVERIFY(section(QStringLiteral("提交")).isEmpty());
+        QVERIFY(clickLink(QStringLiteral("back:")));
+        QVERIFY(QTest::qWaitFor([&] { return w->m_shownResult && w->m_shownKey == w->m_curKey && w->m_shownResult->req.kind == DiffRequest::Commit; }, 10000));
+
+        // a branch name may hold "%2": the count line must not substitute into it
+        git(m_work, {QStringLiteral("branch"), QStringLiteral("pct%2"), QStringLiteral("main")});
+        auto dropPct = qScopeGuard([&] { git(m_work, {QStringLiteral("branch"), QStringLiteral("-q"), QStringLiteral("-D"), QStringLiteral("pct%2")}); });
+        p = openPopup();
+        QVERIFY(p);
+        QVERIFY(QTest::qWaitFor([&] { return popupRow(p, QStringLiteral("pct%2")).isValid(); }, 10000));
+        menu = menuOf(QStringLiteral("pct%2"));
+        QVERIFY(action(menu, "compareCurrent") && action(menu, "compareCurrent")->isEnabled());
+        action(menu, "compareCurrent")->trigger();
+        menu.reset();
+        QVERIFY(shownRange(mainTip, kid3));
+        QVERIFY(QTest::qWaitFor([&] { return !section(QStringLiteral("提交")).isEmpty(); }, 10000));
+        QCOMPARE(section(QStringLiteral("提交")).value(0), QStringLiteral("pct%2 独有 1 个提交，kid/3 独有 1 个提交")); // same tip as main
+        QVERIFY(clickLink(QStringLiteral("back:")));
+        QVERIFY(QTest::qWaitFor([&] { return w->m_shownResult && w->m_shownKey == w->m_curKey && w->m_shownResult->req.kind == DiffRequest::Commit; }, 10000));
+    }
+
     // Work trees (b/6 is checked out in <tmp>/wt): listed in the popup and opened in a window of
     // their own; choosing a branch checked out there offers that work tree instead of failing.
     void worktrees()

@@ -58,8 +58,9 @@ enum class RemoteOp { None, Fetch, Pull };
 // Enter switches (or opens a work tree), Ctrl+Enter previews the history of the selected branch without switching, Delete deletes the
 // selected local branch, Esc clears the filter or closes.
 // Row buttons on the hovered row: preview (eye) and delete (trash; local branches other than
-// the current one or one checked out elsewhere); the context menu has the same. Confirmations
-// and results show in a strip inside the popup, so it stays open.
+// the current one or one checked out elsewhere); the context menu has the same, and compares the
+// branch with the current one or with another one (picked by the receiver of compareRequested).
+// Confirmations and results show in a strip inside the popup, so it stays open.
 class BranchPopup : public QFrame {
     Q_OBJECT
     friend class UiTest; // tests/tst_ui.cpp
@@ -93,6 +94,9 @@ public:
 signals:
     void branchChosen(const BranchEntry& b);
     void previewRequested(const BranchEntry& b); // show its history without switching
+    // Compare `b` (the old side) with the current branch / HEAD, or with another branch the
+    // receiver lets the user pick (`pickOther`). The popup is closed when this is emitted.
+    void compareRequested(const BranchEntry& b, bool pickOther);
     void worktreeChosen(const QString& path);    // open that work tree
     void newBranchRequested();
     void fetchClicked(); // start, or cancel while busy
@@ -110,6 +114,7 @@ private:
     void activate(const QModelIndex& index);
     void requestDelete(const QModelIndex& index);
     void requestPreview(const QModelIndex& index);
+    void requestCompare(const BranchEntry& b, bool pickOther);
     void openWorktree(const WorktreeEntry& wt);
     void showWorktrees(); // scrolls to the work tree group and selects the first other one
     void showRowMenu(const QPoint& pos);

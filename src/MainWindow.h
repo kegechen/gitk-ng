@@ -68,6 +68,14 @@ struct LaunchOptions {
     bool quitAfterLoad = false;
 };
 
+// The two sides of a comparison of branches: the range diff names them (instead of bare hashes)
+// and says how many commits each has that the other lacks.
+struct RangeNames {
+    QString oldName, newName;
+    QByteArray oldHash, newHash; // the tips compared
+    int onlyOld = -1, onlyNew = -1; // commits only that side has (-1: not known yet)
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
     friend class UiTest; // tests/tst_ui.cpp
@@ -143,7 +151,10 @@ private:
     void requestDiffForCurrent();
     DiffRequest requestForRow(int row) const;
     void onDiffLoaded(const DiffResultPtr& r);
-    void showRangeDiff(const QByteArray& base, const QByteArray& hash);
+    // The diff between two versions (`hash` empty: the work tree). `names` set: they are branches.
+    void showRangeDiff(const QByteArray& base, const QByteArray& hash, const RangeNames& names = {});
+    // Whether the comparison `r` is the one of branches in m_rangeNames.
+    bool rangeNamed(const DiffRequest& r) const;
     int buildDocument(const DiffResult& r, std::vector<DiffLine>& lines, QStringList& links);
     // Re-renders the shown result in place (expand / collapse in the commit header).
     void rebuildDocument();
@@ -221,6 +232,10 @@ private:
     // Branch preview: the log shows that branch only; HEAD, the work tree and the local changes
     // are left alone. A bar under the top bar offers switching to it, or leaving the preview.
     void previewBranch(const BranchEntry& b);
+    // Branch comparison (the popup's context menu): `b` against HEAD, or against a branch picked in
+    // a picker where the popup was. The detail pane shows the diff of the two tips.
+    void onBranchCompare(const BranchEntry& b, bool pickOther);
+    void compareBranches(const RangeNames& sides);
     void exitBranchPreview(bool reloadLog = true);
     bool previewing() const { return !m_preview.name.isEmpty(); }
     void updatePreviewBar();
@@ -392,6 +407,9 @@ private:
     QByteArray m_foldHash;
     bool m_kidsExpanded = false;
     bool m_refsExpanded = false;
+    // the names of the range comparison last started (applies while its hashes match the diff)
+    RangeNames m_rangeNames;
+    QVector<BranchEntry> m_branches; // local, then remote, as the popup lists them (for the picker of a comparison)
 
     // navigation history
     QVector<QByteArray> m_history;

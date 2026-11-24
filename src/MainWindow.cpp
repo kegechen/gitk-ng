@@ -2185,7 +2185,7 @@ void MainWindow::requestDiffForCurrent()
     }
 }
 
-void MainWindow::showRangeDiff(const QByteArray& base, const QByteArray& hash)
+void MainWindow::showRangeDiff(const QByteArray& base, const QByteArray& hash, const RangeNames& names)
 {
     DiffRequest r;
     r.kind = DiffRequest::Range;
@@ -2193,12 +2193,19 @@ void MainWindow::showRangeDiff(const QByteArray& base, const QByteArray& hash)
     r.hash = hash;
     r.context = m_context;
     r.ignoreWs = m_ignoreWs;
+    m_rangeNames = names; // before the request: a cached diff is delivered at once
     m_fileOnly.clear();
     m_keepFileList = false;
     showTextDiff();
     m_curReq = r;
     m_curKey = r.key();
     m_loader->request(r);
+}
+
+bool MainWindow::rangeNamed(const DiffRequest& r) const
+{
+    return r.kind == DiffRequest::Range && !m_rangeNames.oldName.isEmpty() && r.base == m_rangeNames.oldHash &&
+           r.hash == m_rangeNames.newHash;
 }
 
 void MainWindow::onDiffLoaded(const DiffResultPtr& r)
@@ -2286,8 +2293,13 @@ void MainWindow::updateDiffBar(const DiffResult* r)
     case DiffRequest::Unstaged: title = QStringLiteral("<b>未暂存的修改</b>"); break;
     case DiffRequest::Staged: title = QStringLiteral("<b>已暂存的修改</b>"); break;
     case DiffRequest::Range:
-        title = QStringLiteral("<b>%1</b> → <b>%2</b>")
-                    .arg(shortHash(r->req.base), r->req.hash.isEmpty() ? QStringLiteral("工作区") : shortHash(r->req.hash));
+        if (rangeNamed(r->req)) {
+            // the bar must not grow with long names: shortened in the middle (the document has them whole)
+            auto brief = [](const QString& n) { return (n.size() > 32 ? n.left(14) + QChar(0x2026) + n.right(15) : n).toHtmlEscaped(); };
+            title = QStringLiteral("<b>%1</b> → <b>%2</b>").arg(brief(m_rangeNames.oldName), brief(m_rangeNames.newName));
+        } else
+            title = QStringLiteral("<b>%1</b> → <b>%2</b>")
+                        .arg(shortHash(r->req.base), r->req.hash.isEmpty() ? QStringLiteral("工作区") : shortHash(r->req.hash));
         break;
     }
     title += QStringLiteral("&nbsp;&nbsp;<span style='color:%1'>%2 个文件</span>&nbsp;&nbsp;<span style='color:%3'>+%4</span>&nbsp;<span style='color:%5'>−%6</span>")
@@ -2317,10 +2329,17 @@ int MainWindow::buildDocument(const DiffResult& r, std::vector<DiffLine>& out, Q
         links << target;
         return int(links.size()) - 1;
     };
-    auto commitLine = [&](const QString& label, const QByteArray& hash) {
+    // `name`: the branch the commit is the tip of, in front of it
+    auto commitLine = [&](const QString& label, const QByteArray& hash, const QString& name = QString()) {
         const QString sh = shortHash(hash);
-        QString text = sh;
-        QVector<DiffSpan> spans{{0, int(sh.size()), SsLink, addLink(QStringLiteral("commit:") + QString::fromLatin1(hash))}};
+        QString text;
+        QVector<DiffSpan> spans;
+        if (!name.isEmpty()) {
+            spans.push_back({0, int(name.size()), SsAccent, -1});
+            text = name + QStringLiteral("    ");
+        }
+        spans.push_back({int(text.size()), int(sh.size()), SsLink, addLink(QStringLiteral("commit:") + QString::fromLatin1(hash))});
+        text += sh;
         const int row = m_model->rowOf(hash);
         if (row >= 0) {
             const QString subj = m_model->at(row).subject;
@@ -2542,15 +2561,38 @@ int MainWindow::buildDocument(const DiffResult& r, std::vector<DiffLine>& out, Q
         break;
     }
     case DiffRequest::Range: {
-        add(LkSubject, QStringLiteral("比较两个版本"));
-        commitLine(QStringLiteral("旧"), r.req.base);
+        const bool branches = rangeNamed(r.req);
+        const RangeNames& n = m_rangeNames;
+        add(LkSubject, branches ? QStringLiteral("比较两个分支") : QStringLiteral("比较两个版本"));
+        commitLine(QStringLiteral("旧"), r.req.base, branches ? n.oldName : QString());
         if (r.req.hash.isEmpty())
             add(LkField, QStringLiteral("工作区（包含尚未暂存的修改）"), QStringLiteral("新"));
         else
-            commitLine(QStringLiteral("新"), r.req.hash);
+            commitLine(QStringLiteral("新"), r.req.hash, branches ? n.newName : QString());
+        if (branches && n.onlyOld >= 0 && n.onlyNew >= 0) {
+            // what each side has that the other lacks (git rev-list --left-right --count old...new)
+            const QString text = r.req.base == r.req.hash
+                                     ? QStringLiteral("两个分支指向同一个提交")
+                                     // one multi-argument call: a name with "%2" in it is not substituted again
+                                     : QStringLiteral("%1 独有 %2 个提交，%3 独有 %4 个提交")
+                                           .arg(n.oldName, QString::number(n.onlyOld), n.newName, QString::number(n.onlyNew));
+            add(LkField, text, QStringLiteral("提交"), {{0, int(text.size()), SsDim, -1}});
+        }
         add(LkSeparator, QString());
         summary();
-        notice(QStringLiteral("正在查看两个版本之间的差异。"), QStringLiteral("返回当前提交"), QStringLiteral("back:"));
+        if (branches) {
+            QString text = QStringLiteral("正在查看两个分支最新提交之间的差异（git diff 旧 新）。");
+            QVector<DiffSpan> spans;
+            for (const auto& [linkText, target] : {std::pair{QStringLiteral("交换两侧"), QStringLiteral("swap:")},
+                                                   std::pair{QStringLiteral("返回当前提交"), QStringLiteral("back:")}}) {
+                text += QStringLiteral("  ");
+                spans.push_back({int(text.size()), int(linkText.size()), SsLink, addLink(target)});
+                text += linkText;
+            }
+            add(LkNotice, text, QString(), spans);
+        } else {
+            notice(QStringLiteral("正在查看两个版本之间的差异。"), QStringLiteral("返回当前提交"), QStringLiteral("back:"));
+        }
         break;
     }
     }
@@ -2596,6 +2638,18 @@ void MainWindow::onLinkActivated(const QString& link)
         m_mergeBtn->setChecked(link.endsWith(QLatin1Char('1')));
     } else if (link == QLatin1String("back:")) {
         requestDiffForCurrent();
+    } else if (link == QLatin1String("swap:")) {
+        if (m_shownResult && rangeNamed(m_shownResult->req)) {
+            const RangeNames& n = m_rangeNames;
+            RangeNames swapped;
+            swapped.oldName = n.newName;
+            swapped.newName = n.oldName;
+            swapped.oldHash = n.newHash;
+            swapped.newHash = n.oldHash;
+            swapped.onlyOld = n.onlyNew;
+            swapped.onlyNew = n.onlyOld;
+            compareBranches(swapped);
+        }
     } else if (link == QLatin1String("kids:")) {
         m_kidsExpanded = !m_kidsExpanded;
         rebuildDocument();
@@ -2769,13 +2823,15 @@ void MainWindow::showBlobDiff(const FileEntry& f, bool force)
         if (!deleted)
             b = BlobSource::git(QLatin1Char(':') + f.path, QStringLiteral("索引"));
         break;
-    case DiffRequest::Range:
+    case DiffRequest::Range: {
+        const bool branches = rangeNamed(q); // the picture is captioned with the branch
         if (!added)
-            a = BlobSource::git(at(q.base, oldPath), shortHash(q.base) + renamed);
+            a = BlobSource::git(at(q.base, oldPath), (branches ? m_rangeNames.oldName : shortHash(q.base)) + renamed);
         if (!deleted)
             b = q.hash.isEmpty() ? BlobSource::file(workFile, QStringLiteral("工作区"))
-                                 : BlobSource::git(at(q.hash, f.path), shortHash(q.hash));
+                                 : BlobSource::git(at(q.hash, f.path), branches ? m_rangeNames.newName : shortHash(q.hash));
         break;
+    }
     }
 
     ImageDiffView* v = imageView();
@@ -3376,6 +3432,7 @@ void MainWindow::fillBranchPopup(bool open, const Git::Result& r, const QVector<
             rb.tip += QStringLiteral("\n按上次获取到的远程状态切换，不需要联网");
     }
 
+    m_branches = locals + remotes;
     if (open) {
         m_branchPopup = new BranchPopup(this);
         connect(m_branchPopup, &BranchPopup::branchChosen, this, &MainWindow::onBranchChosen);
@@ -3397,6 +3454,7 @@ void MainWindow::fillBranchPopup(bool open, const Git::Result& r, const QVector<
         });
         connect(m_branchPopup, &BranchPopup::deleteRequested, this, &MainWindow::confirmBranchDelete);
         connect(m_branchPopup, &BranchPopup::previewRequested, this, &MainWindow::previewBranch);
+        connect(m_branchPopup, &BranchPopup::compareRequested, this, &MainWindow::onBranchCompare);
         connect(m_branchPopup, &BranchPopup::worktreeChosen, this, &MainWindow::openWorktreeWindow);
     }
     m_branchPopup->setBranches(locals, remotes,
@@ -3694,6 +3752,73 @@ void MainWindow::previewBranch(const BranchEntry& b)
         trySelectPending();
     else
         reload(false);
+}
+
+void MainWindow::onBranchCompare(const BranchEntry& b, bool pickOther)
+{
+    if (b.name.isEmpty() || b.hash.isEmpty())
+        return;
+    RangeNames sides; // `b` is the old side, as the commit menu's "与 HEAD 比较" has the commit
+    sides.oldName = b.name;
+    sides.oldHash = b.hash.toLatin1();
+    if (!pickOther) {
+        if (m_headHash.isEmpty()) { // a branch without commits yet
+            flashStatus(QStringLiteral("当前分支还没有提交，没有可比较的内容"));
+            return;
+        }
+        sides.newName = m_detached ? QStringLiteral("HEAD @ %1").arg(shortHash(m_headHash)) : m_headName;
+        sides.newHash = m_headHash;
+        compareBranches(sides);
+        return;
+    }
+    QVector<PickerItem> items;
+    for (const BranchEntry& o : std::as_const(m_branches)) {
+        if (o.hash.isEmpty() || (o.remote == b.remote && o.name == b.name))
+            continue; // not itself
+        RangeNames s = sides;
+        s.newName = o.name;
+        s.newHash = o.hash.toLatin1();
+        PickerItem it;
+        it.text = o.name;
+        it.group = o.remote ? QStringLiteral("远程分支") : QStringLiteral("本地分支");
+        it.current = o.current;
+        it.info = o.current ? QStringLiteral("当前分支") : o.time ? relTime(o.time) : QString();
+        it.tip = QStringLiteral("比较 %1 → %2\n两个分支最新提交之间的差异").arg(b.name, o.name);
+        it.action = [this, s] { compareBranches(s); };
+        items << it;
+    }
+    if (items.isEmpty()) {
+        flashStatus(QStringLiteral("没有其他分支可以比较"));
+        return;
+    }
+    // where the branch popup was, once it is gone
+    QTimer::singleShot(0, this, [this, items, name = b.name] {
+        openPicker(QStringLiteral("比较 %1 与…").arg(name), QStringLiteral("筛选分支（模糊匹配），选中后比较"), items, m_branchChip);
+    });
+}
+
+void MainWindow::compareBranches(const RangeNames& sides)
+{
+    if (sides.oldHash.isEmpty() || sides.newHash.isEmpty())
+        return;
+    showRangeDiff(sides.oldHash, sides.newHash, sides);
+    if (sides.onlyOld >= 0 && sides.onlyNew >= 0)
+        return;
+    // the commits each side has that the other lacks; the diff does not wait for it
+    const QByteArray oldHash = sides.oldHash, newHash = sides.newHash;
+    Git::runAsync({QStringLiteral("rev-list"), QStringLiteral("--left-right"), QStringLiteral("--count"),
+                   QString::fromLatin1(oldHash) + QStringLiteral("...") + QString::fromLatin1(newHash)},
+                  m_dir, this, [this, oldHash, newHash](const Git::Result& r) {
+                      if (!r.ok() || m_rangeNames.oldHash != oldHash || m_rangeNames.newHash != newHash)
+                          return; // another comparison was started meanwhile
+                      const QList<QByteArray> n = r.out.simplified().split(' ');
+                      if (n.size() != 2)
+                          return;
+                      m_rangeNames.onlyOld = n[0].toInt();
+                      m_rangeNames.onlyNew = n[1].toInt();
+                      if (m_shownResult && rangeNamed(m_shownResult->req))
+                          rebuildDocument();
+                  });
 }
 
 void MainWindow::exitBranchPreview(bool reloadLog)
