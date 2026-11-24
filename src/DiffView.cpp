@@ -754,11 +754,12 @@ void DiffView::paintLine(QPainter& p, int i, int y, int sx, const Pos* s0, const
     if (gutter)
         p.setClipRect(QRect(m_gutterW, y, w - m_gutterW, h));
 
+    int selC0 = -1, selC1 = -1; // the selected columns of this line
     if (s0 && i >= s0->line && i <= s1->line) {
-        const int c0 = i == s0->line ? s0->col : 0;
-        const int c1 = i == s1->line ? s1->col : int(L.text.size());
-        const qreal x0 = x + colX(i, c0);
-        qreal x1 = x + colX(i, c1);
+        selC0 = i == s0->line ? s0->col : 0;
+        selC1 = i == s1->line ? s1->col : int(L.text.size());
+        const qreal x0 = x + colX(i, selC0);
+        qreal x1 = x + colX(i, selC1);
         if (i != s1->line)
             x1 += fm.horizontalAdvance(QLatin1Char(' '));
         if (x1 > x0)
@@ -842,10 +843,33 @@ void DiffView::paintLine(QPainter& p, int i, int y, int sx, const Pos* s0, const
             }
             const qreal x0 = x + colX(i, s.start) - kBadgePad, x1 = x + colX(i, s.start + s.len) + kBadgePad;
             const qreal bh = std::min<qreal>(h - 4, std::round(fm.height() + 2));
+            const QRectF box(x0 + 0.5, y + std::round((h - bh) / 2) + 0.5, x1 - x0 - 1, bh - 1);
             p.setRenderHint(QPainter::Antialiasing, true);
             p.setPen(QPen(border, 1));
             p.setBrush(fill);
-            p.drawRoundedRect(QRectF(x0 + 0.5, y + std::round((h - bh) / 2) + 0.5, x1 - x0 - 1, bh - 1), 4, 4);
+            p.drawRoundedRect(box, 4, 4);
+            // Selected: the badge (the part the selection covers) turns a deeper blue than the
+            // selection around it; its own colours on top of the selection read as not selected.
+            const int a = std::max(selC0, s.start), b = std::min(selC1, s.start + s.len);
+            if (selC0 >= 0 && a < b) {
+                const bool whole = a == s.start && b == s.start + s.len;
+                const qreal from = a == s.start ? x0 : x + colX(i, a), to = b == s.start + s.len ? x1 : x + colX(i, b);
+                QColor selFill, selBorder;
+                if (s.style == SsRefHead) {
+                    selFill = selBorder = mix(fill, Qt::black, 0.25);
+                } else {
+                    selFill = mix(t.textSel, t.accent, t.dark ? 0.30 : 0.22);
+                    selBorder = mix(border, t.accent, 0.6);
+                    if (whole)
+                        fg = t.text; // a dim name (remote branch) would fade on the blue
+                }
+                p.save();
+                p.setClipRect(QRectF(from, y, to - from, h), Qt::IntersectClip);
+                p.setPen(QPen(selBorder, 1));
+                p.setBrush(selFill);
+                p.drawRoundedRect(box, 4, 4);
+                p.restore();
+            }
             return fg;
         };
         for (const DiffSpan& s : L.spans) {

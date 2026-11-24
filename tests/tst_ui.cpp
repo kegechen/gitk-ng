@@ -500,6 +500,44 @@ private slots:
                     head = head || (s.style == SsRefHead && l.text.mid(s.start, s.len) == QLatin1String("main"));
         QVERIFY(head);
         shot(diff(), QStringLiteral("05_current_branch"));
+
+        // Selected, a badge turns a deeper blue than the selection around it: its own colours on
+        // top of the selection read as not selected.
+        DiffView* d = diff();
+        int li = -1;
+        DiffSpan rs;
+        for (int k = 0; k < int(d->m_lines.size()) && li < 0; ++k)
+            if (d->m_lines[size_t(k)].label == QStringLiteral("远程"))
+                for (const DiffSpan& s : d->m_lines[size_t(k)].spans)
+                    if (s.style == SsRefRemote) {
+                        li = k;
+                        rs = s;
+                        break;
+                    }
+        QVERIFY(li >= 0);
+        d->verticalScrollBar()->setValue(0);
+        d->horizontalScrollBar()->setValue(0);
+        // inside the badge, in its padding before the name
+        auto padColor = [&] {
+            const QImage img = d->viewport()->grab().toImage();
+            const qreal dpr = img.devicePixelRatio();
+            const qreal x = d->originX(li) + d->colX(li, rs.start) - DiffView::kBadgePad / 2.0;
+            const qreal y = (d->m_tops[size_t(li)] + d->m_tops[size_t(li) + 1]) / 2.0;
+            return img.pixelColor(QPoint(int(x * dpr), int(y * dpr)));
+        };
+        auto alike = [](const QColor& a, const QColor& b) {
+            return std::abs(a.red() - b.red()) <= 3 && std::abs(a.green() - b.green()) <= 3 && std::abs(a.blue() - b.blue()) <= 3;
+        };
+        const Theme& t = Theme::current();
+        const QColor plain = padColor();
+        QVERIFY2(alike(plain, mix(t.base, t.accent, 0.07)), qPrintable(plain.name()));
+        d->m_anchor = {li - 1, 2}; // from inside the current branch's badge (分支 main 当前) on
+        d->m_caret = {li + 1, 0};
+        const QColor picked = padColor();
+        QVERIFY2(alike(picked, mix(t.textSel, t.accent, t.dark ? 0.30 : 0.22)), qPrintable(picked.name()));
+        shot(d, QStringLiteral("05b_badge_selected"));
+        d->m_anchor = d->m_caret = {};
+        d->viewport()->update();
     }
 
     // Search: several words AND-ed, commit bodies included (background git log --grep). The
