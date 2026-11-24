@@ -4,7 +4,14 @@
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
+#include <algorithm>
 #include <memory>
+#include <vector>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
 
 namespace Git {
 
@@ -94,7 +101,7 @@ Result run(const QStringList& args, const QString& workDir, int timeoutMs)
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(2000);
-        r.err = "timeout";
+        r.err = QStringLiteral("超时：git %1 在 %2 秒内没有完成").arg(args.value(0)).arg(timeoutMs / 1000.0).toUtf8();
         return r;
     }
     r.out = p.readAllStandardOutput();
@@ -146,6 +153,67 @@ void cancel(QPointer<QProcess>& p)
         }
     }
     p = nullptr;
+}
+
+#ifdef Q_OS_WIN
+// When the process `pid` was created (0: unknown, e.g. gone already).
+static quint64 creationTime(DWORD pid)
+{
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h)
+        return 0;
+    FILETIME c, e, k, u;
+    quint64 t = 0;
+    if (GetProcessTimes(h, &c, &e, &k, &u))
+        t = (quint64(c.dwHighDateTime) << 32) | c.dwLowDateTime;
+    CloseHandle(h);
+    return t;
+}
+#endif
+
+void killTree(QProcess* p)
+{
+    if (!p || p->state() == QProcess::NotRunning)
+        return;
+#ifdef Q_OS_WIN
+    // The descendants, found by their parent process id. Windows keeps a dead parent's id in its
+    // children, and ids are reused: a "child" created before its parent is not one.
+    struct Proc {
+        DWORD pid, parent;
+    };
+    std::vector<Proc> all;
+    if (HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W e;
+        e.dwSize = sizeof(e);
+        for (BOOL more = Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e))
+            all.push_back({e.th32ProcessID, e.th32ParentProcessID});
+        CloseHandle(snap);
+    }
+    struct Node {
+        DWORD pid;
+        quint64 created;
+    };
+    const DWORD root = DWORD(p->processId());
+    std::vector<Node> tree{{root, creationTime(root)}};
+    for (size_t k = 0; k < tree.size(); ++k) {
+        for (const Proc& c : all) {
+            if (c.parent != tree[k].pid || c.pid == root || c.pid == 0)
+                continue;
+            if (std::any_of(tree.begin(), tree.end(), [&](const Node& n) { return n.pid == c.pid; }))
+                continue;
+            const quint64 created = creationTime(c.pid);
+            if (created && tree[k].created && created >= tree[k].created)
+                tree.push_back({c.pid, created});
+        }
+    }
+    for (size_t k = 1; k < tree.size(); ++k) {
+        if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, tree[k].pid)) {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+#endif
+    p->kill();
 }
 
 bool startDetached(const QStringList& args, const QString& workDir)

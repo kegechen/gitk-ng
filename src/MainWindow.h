@@ -260,8 +260,19 @@ private:
     // rebase cut short leaves the repository half-way, the changes parked in the autostash.
     bool pullIntegrating() const;
     void cancelRemoteOp(); // refused while pullIntegrating()
+    // Waiting on the remote: connecting, logging in, a transfer under way. Not once the refs are
+    // written (the pull integrating, housekeeping): silence is no hang then.
+    bool waitingOnRemote() const;
+    // How long the remote has said nothing (seconds), while waitingOnRemote(); else 0.
+    int remoteQuietSecs() const;
+    // Every second while a fetch / pull runs: the progress, and the timeout — the remote silent
+    // for kRemoteTimeoutSecs stops it as failed, with the likely causes.
+    void onRemoteTick();
+    static constexpr int kRemoteQuietNoticeSecs = 15; // from then on the progress says so
+    static constexpr int kRemoteTimeoutSecs = 120;
     void onRemoteOutput();
-    void onRemoteFinished(QProcess* p, bool ok, const QString& startError);
+    // `why`: the cause when git itself did not say it (it did not start, it timed out)
+    void onRemoteFinished(QProcess* p, bool ok, const QString& why);
     void finishFetch(bool ok, double secs, const QString& err);
     void finishPull(bool ok, double secs, const QString& err);
     void reportPull(const QString& text, bool problem, const QString& details = {});
@@ -349,8 +360,10 @@ private:
     QPointer<QProcess> m_fetchProc;
     RemoteOp m_remoteOp = RemoteOp::None;
     QString m_pullBranch;    // the branch being updated
+    QString m_pullFrom;      // where its commits come from ("origin/main")
     QByteArray m_pullBefore; // its tip before
     QElapsedTimer m_fetchClock;
+    qint64 m_fetchHeard = 0; // m_fetchClock at the last output
     QTimer m_fetchTick;
     QString m_fetchPhase;
     QByteArray m_fetchOut; // stdout and stderr

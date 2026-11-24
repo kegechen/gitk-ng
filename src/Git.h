@@ -41,6 +41,11 @@ QProcess* runAsync(const QStringList& args, const QString& workDir, QObject* con
 // Kill a pending async process without invoking its callback.
 void cancel(QPointer<QProcess>& p);
 
+// Kills a running process together with the processes it started. On Windows QProcess::kill()
+// ends only the process itself: `git pull` would leave its `git fetch`, git-remote-https / ssh
+// (and a credential helper's login window) running on, still waiting on the network.
+void killTree(QProcess* p);
+
 bool startDetached(const QStringList& args, const QString& workDir);
 
 } // namespace Git

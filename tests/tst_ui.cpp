@@ -56,6 +56,11 @@
 #include <QWheelEvent>
 #include <memory>
 
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
+
 namespace {
 
 QTemporaryDir* g_tmp = nullptr;
@@ -74,6 +79,37 @@ QByteArray git(const QString& dir, const QStringList& args, const QByteArray& in
         qWarning("git %s failed: %s", qPrintable(args.join(QLatin1Char(' '))), p.readAllStandardError().constData());
     return p.readAllStandardOutput().trimmed();
 }
+
+#ifdef Q_OS_WIN
+// The processes `pid` started, and the ones they started.
+QVector<quint32> descendants(quint32 pid)
+{
+    QVector<QPair<quint32, quint32>> all; // pid, parent
+    if (HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W e;
+        e.dwSize = sizeof(e);
+        for (BOOL more = Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e))
+            all.append({quint32(e.th32ProcessID), quint32(e.th32ParentProcessID)});
+        CloseHandle(snap);
+    }
+    QVector<quint32> tree{pid};
+    for (qsizetype k = 0; k < tree.size(); ++k)
+        for (const auto& [p, parent] : all)
+            if (parent == tree[k] && !tree.contains(p))
+                tree.append(p);
+    return tree.mid(1);
+}
+
+bool alive(quint32 pid)
+{
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h)
+        return false;
+    const bool running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    return running;
+}
+#endif
 
 // fast-import stream builder (data lengths are in bytes)
 struct Stream {
@@ -1217,7 +1253,9 @@ private slots:
                     return true;
             return false;
         };
-        QVERIFY(QTest::qWaitFor([&] { return statusSays(QStringLiteral("已是最新（本地有 1 个提交尚未推送）")); }, 30000));
+        // ...naming what it compared, so that it is plain the remote was asked
+        QVERIFY(QTest::qWaitFor([&] { return statusSays(QStringLiteral("已是最新")); }, 30000));
+        QVERIFY(statusSays(QStringLiteral("origin/main 的最新提交")) && statusSays(QStringLiteral("本地有 1 个提交尚未推送")));
 
         // a conflict (both add m.txt): the rebase stops; aborting it puts everything back
         commit(theirs, QStringLiteral("m.txt"), "theirs\n");
@@ -1271,6 +1309,52 @@ private slots:
         pull->trigger();
         QVERIFY(QTest::qWaitFor([&] { return promptText(p).contains(QStringLiteral("已在远程删除")); }, 15000));
         QVERIFY(pw->m_remoteOp == RemoteOp::None);
+
+        // A remote that never answers (the ext:: command waits for input that never comes):
+        // after a while the progress says so; at the timeout the pull is stopped, together with
+        // the processes it started, and reported as failed, with the likely causes.
+        git(mine, {QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("main")});
+        git(mine, {QStringLiteral("config"), QStringLiteral("protocol.ext.allow"), QStringLiteral("always")});
+        git(mine, {QStringLiteral("remote"), QStringLiteral("set-url"), QStringLiteral("origin"),
+                   QStringLiteral("ext::git hash-object --stdin")});
+        pull->trigger();
+        QVERIFY(QTest::qWaitFor([&] { return pw->m_fetchProc && pw->m_fetchProc->state() == QProcess::Running; }, 15000));
+        QVERIFY(pw->waitingOnRemote());
+        pw->m_fetchHeard -= 1000 * (MainWindow::kRemoteQuietNoticeSecs + 1);
+        pw->updateRemoteStatus();
+        QVERIFY2(pw->m_fetchLabel->text().contains(QStringLiteral("秒无响应")), qPrintable(pw->m_fetchLabel->text()));
+        QVERIFY2(p->m_fetchLabel->text().contains(QStringLiteral("秒无响应")), qPrintable(p->m_fetchLabel->text()));
+        QVERIFY(p->m_fetchLabel->toolTip().contains(QStringLiteral("超时")));
+        shot(p, QStringLiteral("17e_pull_quiet"));
+#ifdef Q_OS_WIN
+        QVector<quint32> started; // git fetch, git remote-ext, the command
+        QVERIFY(QTest::qWaitFor([&] {
+            started = descendants(quint32(pw->m_fetchProc->processId()));
+            return started.size() >= 3;
+        }, 15000));
+#endif
+        pw->m_fetchHeard -= 1000 * MainWindow::kRemoteTimeoutSecs;
+        pw->onRemoteTick();
+        QVERIFY(!pw->m_fetchProc);
+        QVERIFY(pw->m_remoteOp == RemoteOp::None);
+        QVERIFY2(promptText(p).contains(QStringLiteral("更新分支 “main” 失败")) && promptText(p).contains(QStringLiteral("超时")),
+                 qPrintable(promptText(p)));
+#ifdef Q_OS_WIN
+        for (quint32 pid : started)
+            QVERIFY2(QTest::qWaitFor([&] { return !alive(pid); }, 5000), qPrintable(QString::number(pid)));
+#endif
+        shot(p, QStringLiteral("17f_pull_timeout"));
+
+        // a failed fetch shows in the strip as well (not only in a tooltip): the cause in plain
+        // words first, then what git said
+        git(mine, {QStringLiteral("remote"), QStringLiteral("set-url"), QStringLiteral("origin"), root + QStringLiteral("/no-such.git")});
+        QTest::mouseClick(p->m_fetchBtn, Qt::LeftButton);
+        QVERIFY(QTest::qWaitFor([&] { return promptText(p).contains(QStringLiteral("获取远程更新失败")); }, 30000));
+        QVERIFY2(promptText(p).contains(QStringLiteral("远程没有这个仓库")) &&
+                     promptText(p).contains(QStringLiteral("does not appear to be a git repository")),
+                 qPrintable(promptText(p)));
+        QCOMPARE(p->m_fetchLabel->text(), QStringLiteral("获取失败"));
+        shot(p, QStringLiteral("17g_fetch_failed"));
         QVERIFY(close(p));
     }
 
