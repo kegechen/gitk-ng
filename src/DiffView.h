@@ -4,6 +4,7 @@
 
 #include <QAbstractScrollArea>
 #include <QFont>
+#include <QHash>
 #include <QRawFont>
 #include <QStringList>
 #include <QTimer>
@@ -82,9 +83,17 @@ private:
     };
     static bool less(const Pos& a, const Pos& b) { return a.line < b.line || (a.line == b.line && a.col < b.col); }
 
+    struct WrapSegment {
+        int start = 0;
+        int len = 0;
+    };
     void relayout();
     void updateScrollBars();
     int kindHeight(quint8 kind) const;
+    int lineHeight(int i) const;
+    int wrapTopPad(quint8 kind) const { return kind == LkSubject ? 5 : 0; }
+    int wrapRowH(quint8 kind) const { return kind == LkSubject ? m_subjectLineH : m_uiH; }
+    static bool isWrapped(quint8 kind) { return kind == LkSubject || kind == LkBody; }
     int lineAtY(int docY) const;
     const QFont& fontFor(quint8 kind) const;
     bool isMono(quint8 kind) const { return kind >= LkMeta; }
@@ -139,13 +148,16 @@ private:
     std::vector<FileEntry> m_files;
     QStringList m_links;
     std::vector<int> m_tops;
+    QHash<int, QVector<WrapSegment>> m_wraps; // soft-wrapped visual lines for LkSubject / LkBody
+    int m_wrapW = 0;
+    bool m_hasWrappable = false;
     QString m_message;
     int m_contentW = 0;
 
     QFont m_ui, m_mono, m_monoAlt, m_subject, m_bold, m_badge;
     QRawFont m_monoRaw; // glyph coverage of the mono face alone
     qreal m_charW = 7;
-    int m_monoH = 18, m_uiH = 22, m_subjectH = 36, m_fileH = 44, m_fileGap = 12, m_blankH = 10, m_sepH = 18, m_noticeH = 32;
+    int m_monoH = 18, m_uiH = 22, m_subjectLineH = 26, m_subjectH = 36, m_fileH = 44, m_fileGap = 12, m_blankH = 10, m_sepH = 18, m_noticeH = 32;
     int m_gutterW = 0, m_numW = 0, m_labelW = 70;
     const int m_pad = 16;
 

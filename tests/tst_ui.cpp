@@ -2239,6 +2239,62 @@ private slots:
         rw->m_search->clear();
     }
 
+    // Long single-line commit subject and body wrap automatically to viewport width:
+    // no horizontal scrolling needed, selection copies without bogus newlines, and resizing re-wraps.
+    void commitMessageWrap()
+    {
+        DiffView view;
+        view.resize(420, 320);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+
+        const QString longSubj = QStringLiteral("这是一个非常长的单行提交标题用于验证自动换行功能是否能够正确地在视图宽度内折行显示避免水平滚动");
+        const QString longBody = QStringLiteral("这是一段很长的单行提交描述信息，里面包含中文标点、English words 以及关键词 TARGET_WORD，用来确认提交正文在一行写很长时也会自动换行，并且选中复制不会多出换行符。");
+        std::vector<DiffLine> lines;
+        DiffLine s;
+        s.kind = LkSubject;
+        s.text = longSubj;
+        lines.push_back(s);
+        DiffLine b;
+        b.kind = LkBody;
+        b.text = longBody;
+        lines.push_back(b);
+        view.setContent(std::move(lines), {}, {});
+
+        QVERIFY(view.m_wraps.contains(0));
+        QVERIFY(view.m_wraps.value(0).size() > 1);
+        QVERIFY(view.lineHeight(0) > view.kindHeight(LkSubject));
+        QVERIFY(view.m_wraps.contains(1));
+        QVERIFY(view.m_wraps.value(1).size() > 1);
+        QVERIFY(view.lineHeight(1) > view.kindHeight(LkBody));
+        QCOMPARE(view.horizontalScrollBar()->maximum(), 0);
+
+        // drag across the wrapped body lines: copies a single logical line with no extra '\n'
+        const auto& bodySegs = view.m_wraps.value(1);
+        const int y0 = view.m_tops[1] + view.wrapRowH(LkBody) / 2;
+        const int y1 = view.m_tops[1] + (int(bodySegs.size()) - 1) * view.wrapRowH(LkBody) + view.wrapRowH(LkBody) / 2;
+        const QPoint p0(view.m_pad, y0);
+        const QPoint p1(view.viewport()->width() - view.m_pad, y1);
+        QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, p0);
+        QTest::mouseMove(view.viewport(), p1);
+        QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, p1);
+        QCOMPARE(view.selectedText(), longBody);
+
+        // search highlighting on wrapped body works and paints cleanly
+        view.setHighlight({QStringLiteral("TARGET_WORD")}, Qt::CaseInsensitive, (1u << LkSubject) | (1u << LkBody));
+        QCOMPARE(view.hitCount(), 1);
+        view.setCurrentHit(0, true);
+        QVERIFY(!view.grab().isNull());
+
+        // resizing wider reduces the number of wrapped rows
+        const int narrowRows = int(view.m_wraps.value(1).size());
+        view.resize(1200, 320);
+        QVERIFY(QTest::qWaitFor([&] {
+            const int wideRows = view.m_wraps.contains(1) ? int(view.m_wraps.value(1).size()) : 1;
+            return wideRows < narrowRows;
+        }, 5000));
+    }
+
     // The README screenshots: GITK_NG_README_REPO=<a repository made by tools/make_demo_repo.py>,
     // written to $GITK_NG_README_OUT (default: the test output). Skipped without it.
     void readmeShots()
