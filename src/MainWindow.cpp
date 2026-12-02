@@ -977,8 +977,11 @@ QWidget* MainWindow::buildTopBar()
             showZoomBubble(true);
     });
     h->addWidget(m_zoomBtn);
-    m_refreshBtn = glyphButton(bar, GRefresh, QStringLiteral("刷新（F5）"));
-    connect(m_refreshBtn, &QToolButton::clicked, this, [this] { reload(true); });
+    m_refreshBtn = glyphButton(bar, GRefresh, QStringLiteral("刷新并更新当前分支（git pull --rebase --autostash）"));
+    connect(m_refreshBtn, &QToolButton::clicked, this, [this] {
+        reload(true);
+        startPull();
+    });
     h->addWidget(m_refreshBtn);
     m_themeBtn = glyphButton(bar, GMoon, QStringLiteral("切换深色 / 浅色主题"));
     connect(m_themeBtn, &QToolButton::clicked, this, [this] {

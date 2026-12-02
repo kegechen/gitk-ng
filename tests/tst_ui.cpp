@@ -1257,6 +1257,17 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return statusSays(QStringLiteral("已是最新")); }, 30000));
         QVERIFY(statusSays(QStringLiteral("origin/main 的最新提交")) && statusSays(QStringLiteral("本地有 1 个提交尚未推送")));
 
+        // from the toolbar refresh button: reloads and pulls with rebase
+        commit(theirs, QStringLiteral("r.txt"), "refresh pull\n");
+        git(theirs, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        QTest::mouseClick(pw->m_refreshBtn, Qt::LeftButton);
+        QVERIFY(QTest::qWaitFor([&] { return statusSays(QStringLiteral("拉取了 1 个新提交")); }, 30000));
+        QVERIFY(statusSays(QStringLiteral("本地的 1 个提交已变基")));
+        QVERIFY(pw->m_remoteOp == RemoteOp::None);
+        QCOMPARE(git(mine, {QStringLiteral("rev-list"), QStringLiteral("--count"), QStringLiteral("HEAD..origin/main")}), QByteArray("0"));
+        QCOMPARE(git(mine, {QStringLiteral("rev-list"), QStringLiteral("--count"), QStringLiteral("origin/main..HEAD")}), QByteArray("1"));
+        QCOMPARE(changes(), QByteArray("M a.txt"));
+
         // a conflict (both add m.txt): the rebase stops; aborting it puts everything back
         commit(theirs, QStringLiteral("m.txt"), "theirs\n");
         git(theirs, {QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
