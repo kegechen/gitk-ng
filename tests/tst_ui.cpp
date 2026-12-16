@@ -10,6 +10,7 @@
 #include "DiffView.h"
 #include "FileList.h"
 #include "FontDialog.h"
+#include "Fuzzy.h"
 #include "HexDiff.h"
 #include "ImageDiff.h"
 #include "MainWindow.h"
@@ -2295,6 +2296,133 @@ private slots:
         }, 5000));
     }
 
+    // Regression tests covering P0/P1 review fixes: fuzzy long-string matching, diff path parsing,
+    // subdir single-file diff with spaces/globs, Range diff options retention, and history skipping.
+    void reviewRegressions()
+    {
+        // 1. Fuzzy matching on long strings (>= 36 chars), nullptr hits, and rollback on failure
+        {
+            const QString longBranch = QStringLiteral("feature/user-authentication-service/v2");
+            QVector<int> hits;
+            QVERIFY(fuzzyMatch({QStringLiteral("f2")}, longBranch, &hits) >= 0);
+            QCOMPARE(hits.size(), 2);
+            QVERIFY(fuzzyMatch({QStringLiteral("f2")}, longBranch, nullptr) >= 0);
+            hits = {99};
+            QCOMPARE(fuzzyMatch({QStringLiteral("feat"), QStringLiteral("zzzz")}, longBranch, &hits), -1);
+            QCOMPARE(hits, QVector<int>({99}));
+        }
+
+        // 2. DiffDoc: trailing tab on spaced paths, escaped quote / one-sided quote, empty context line
+        {
+            const QByteArray patch =
+                "diff --git a/docs/read me.txt b/docs/read me.txt\n"
+                "--- a/docs/read me.txt\t\n"
+                "+++ b/docs/read me.txt\t\n"
+                "@@ -1,3 +1,3 @@\n"
+                " line1\n"
+                "\n"
+                "-old\n"
+                "+new\n"
+                "diff --git \"a/q\\\"1.txt\" \"b/q\\\"2.txt\"\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ \"b/q\\\"2 with space.txt\"\t\n"
+                "diff --git a/plain.txt \"b/new\\tname.txt\"\n"
+                "rename from plain.txt\n"
+                "rename to \"new\\tname.txt\"\n";
+            ParsedDiff d;
+            parseDiff(patch, 0, d, 1000);
+            QCOMPARE(d.files.size(), size_t(3));
+            QCOMPARE(d.files[0].path, QStringLiteral("docs/read me.txt"));
+            QCOMPARE(d.files[0].oldPath, QStringLiteral("docs/read me.txt"));
+            QCOMPARE(d.files[0].adds, 1);
+            QCOMPARE(d.files[0].dels, 1);
+            QCOMPARE(d.files[1].path, QStringLiteral("q\"2 with space.txt"));
+            QCOMPARE(d.files[2].path, QStringLiteral("new\tname.txt"));
+        }
+
+        // 3. DiffLoader from a subdirectory with spaced & bracket-glob filenames
+        {
+            const QString repo = g_tmp->path() + QStringLiteral("/subspec");
+            const QString sub = repo + QStringLiteral("/src/users/[id]");
+            QDir().mkpath(sub);
+            git(repo, {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")});
+            git(repo, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("tester")});
+            git(repo, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("tester@example.com")});
+            auto write = [](const QString& p, const QByteArray& b) {
+                QFile f(p);
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write(b);
+            };
+            write(sub + QStringLiteral("/page file.txt"), "hello world\n");
+            git(repo, {QStringLiteral("add"), QStringLiteral("-A")});
+            git(repo, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("init")});
+            const QByteArray head = git(repo, {QStringLiteral("rev-parse"), QStringLiteral("HEAD")});
+
+            DiffLoader loader(repo + QStringLiteral("/src"));
+            DiffResultPtr got;
+            QObject::connect(&loader, &DiffLoader::loaded, &loader, [&](DiffResultPtr r) { got = r; });
+            DiffRequest req;
+            req.kind = DiffRequest::Commit;
+            req.hash = head;
+            req.path = QStringLiteral("src/users/[id]/page file.txt");
+            loader.request(req);
+            QVERIFY(QTest::qWaitFor([&] { return bool(got); }, 10000));
+            QVERIFY2(got->error.isEmpty(), qPrintable(got->error));
+            QCOMPARE(got->diff.files.size(), size_t(1));
+            QCOMPARE(got->diff.files[0].path, QStringLiteral("src/users/[id]/page file.txt"));
+        }
+
+        // 4. Range diff retains Range mode when toggling ignore-whitespace / context
+        {
+            const QByteArray a = m_base;
+            const QByteArray b = m_kid1;
+            w->showRangeDiff(a, b);
+            QVERIFY(QTest::qWaitFor([&] {
+                return w->m_shownResult && w->m_shownResult->req.kind == DiffRequest::Range &&
+                       w->m_shownResult->req.base == a && w->m_shownResult->req.hash == b;
+            }, 10000));
+            w->m_wsBtn->click();
+            QVERIFY(QTest::qWaitFor([&] {
+                return w->m_shownResult && w->m_shownResult->req.kind == DiffRequest::Range &&
+                       w->m_shownResult->req.ignoreWs && w->m_shownResult->req.base == a && w->m_shownResult->req.hash == b;
+            }, 10000));
+            w->m_wsBtn->click();
+            QVERIFY(QTest::qWaitFor([&] {
+                return w->m_shownResult && w->m_shownResult->req.kind == DiffRequest::Range && !w->m_shownResult->req.ignoreWs;
+            }, 10000));
+        }
+
+        // 5. Navigation history skips commits absent from the current model
+        {
+            w->m_history = {m_base, QByteArrayLiteral("0000000000000000000000000000000000000000"), m_kid1};
+            w->m_histPos = 2;
+            w->navigateHistory(-1);
+            QCOMPARE(w->m_histPos, 0);
+            QCOMPARE(w->m_model->at(w->currentRow()).hash, m_base);
+        }
+
+        // 6. CommitModel: search matches merged remote names (RefInfo::remotes)
+        {
+            CommitModel cm;
+            RawCommit rc;
+            rc.hash = QByteArray(40, 'a');
+            rc.subject = QStringLiteral("initial");
+            cm.appendBatch({rc});
+            RefInfo local;
+            local.kind = RefInfo::Local;
+            local.name = QStringLiteral("main");
+            local.remotes = {QStringLiteral("origin")};
+            cm.setRefs({{rc.hash, {local}}});
+            SearchSpec sp;
+            sp.mode = SearchSpec::Text;
+            sp.text = QStringLiteral("origin/main");
+            sp.tokens = {sp.text};
+            cm.setSearch(sp);
+            QCOMPARE(cm.matchCount(), 1);
+        }
+    }
+
     // The README screenshots: GITK_NG_README_REPO=<a repository made by tools/make_demo_repo.py>,
     // written to $GITK_NG_README_OUT (default: the test output). Skipped without it.
     void readmeShots()
@@ -2380,6 +2508,8 @@ int main(int argc, char* argv[])
     qputenv("QT_QPA_PLATFORM", "offscreen:configfile=screens.json");
     qputenv("GITK_NG_SETTINGS", tmp.filePath(QStringLiteral("settings.ini")).toUtf8());
     qputenv("GIT_TERMINAL_PROMPT", "0");
+    qputenv("LC_ALL", "C");
+    qputenv("LANGUAGE", "C");
     // Git for Windows may enable core.fsmonitor system-wide: `git status` would then leave a
     // daemon behind for each throw-away repository (for good, when an aborted run keeps the dir)
     qputenv("GIT_CONFIG_COUNT", "1");
