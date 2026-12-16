@@ -4,6 +4,7 @@
 
 #include <QAbstractScrollArea>
 #include <QFont>
+#include <QFontMetricsF>
 #include <QHash>
 #include <QRawFont>
 #include <QStringList>
@@ -88,6 +89,9 @@ private:
         int len = 0;
     };
     void relayout();
+    void rewrap();
+    void clearInteractionState();
+    int stickyFileAt(int vpY) const;
     void updateScrollBars();
     int kindHeight(quint8 kind) const;
     int lineHeight(int i) const;
@@ -108,8 +112,10 @@ private:
     void setSplit(bool on); // switches the document between its unified and side-by-side form
     void paintSplitRow(QPainter& p, int i, int y, int sx, const Pos* s0, const Pos* s1);
     void paintCell(QPainter& p, int i, int side, int y, int sx, const Pos* s0, const Pos* s1);
-    // Mono lines: characters the mono face lacks are drawn with m_monoAlt explicitly instead of
-    // leaving them to Qt's font merging (whose first use costs 0.4-0.9 s, see Theme::uiFont).
+    // Mono lines: `allAscii` checks whether every character is single-cell printable ASCII (safe for
+    // O(1) col * m_charW coordinate math even with CJK-capable mono fonts); `plainMono` checks
+    // whether m_mono covers every glyph without falling back to m_monoAlt.
+    static bool allAscii(QStringView s);
     bool plainMono(QStringView s) const;
     qreal monoAdvance(QStringView s) const;
     void drawMono(QPainter& p, const QPointF& pt, const QString& s) const;
@@ -149,12 +155,14 @@ private:
     QStringList m_links;
     std::vector<int> m_tops;
     QHash<int, QVector<WrapSegment>> m_wraps; // soft-wrapped visual lines for LkSubject / LkBody
+    std::vector<int> m_wrappableLines;
     int m_wrapW = 0;
     bool m_hasWrappable = false;
     QString m_message;
     int m_contentW = 0;
 
     QFont m_ui, m_mono, m_monoAlt, m_subject, m_bold, m_badge;
+    QFontMetricsF m_fmMono{QFont()}, m_fmMonoAlt{QFont()}, m_fmUi{QFont()}, m_fmSubject{QFont()}, m_fmBold{QFont()};
     QRawFont m_monoRaw; // glyph coverage of the mono face alone
     qreal m_charW = 7;
     int m_monoH = 18, m_uiH = 22, m_subjectLineH = 26, m_subjectH = 36, m_fileH = 44, m_fileGap = 12, m_blankH = 10, m_sepH = 18, m_noticeH = 32;

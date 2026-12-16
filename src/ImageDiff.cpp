@@ -15,6 +15,7 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -94,31 +95,37 @@ private:
 QImage poolMask(const QImage& mask, const QSize& target)
 {
     QImage out(target, QImage::Format_ARGB32_Premultiplied);
+    if (out.isNull() || mask.isNull() || target.isEmpty())
+        return QImage();
     out.fill(0);
-    if (mask.isNull() || target.isEmpty())
-        return out;
     const qreal sx = target.width() / qreal(mask.width()), sy = target.height() / qreal(mask.height());
     QRgb mark = 0;
+    const int tw = target.width(), th = target.height();
     for (int y = 0; y < mask.height(); ++y) {
         const QRgb* row = reinterpret_cast<const QRgb*>(mask.constScanLine(y));
-        QRgb* dst = reinterpret_cast<QRgb*>(out.scanLine(std::min(target.height() - 1, int(y * sy))));
+        QRgb* dst = reinterpret_cast<QRgb*>(out.scanLine(std::min(th - 1, int(y * sy))));
         for (int x = 0; x < mask.width(); ++x)
             if (row[x]) {
                 mark = row[x];
-                dst[std::min(target.width() - 1, int(x * sx))] = row[x];
+                dst[std::min(tw - 1, int(x * sx))] = row[x];
             }
     }
     if (!mark)
         return out;
     QImage fat = out;
-    for (int y = 0; y < target.height(); ++y) {
+    QVector<QRgb*> fatRows(th);
+    for (int y = 0; y < th; ++y)
+        fatRows[y] = reinterpret_cast<QRgb*>(fat.scanLine(y));
+    for (int y = 0; y < th; ++y) {
         const QRgb* row = reinterpret_cast<const QRgb*>(out.constScanLine(y));
-        for (int x = 0; x < target.width(); ++x) {
+        const int y0 = std::max(0, y - 1), y1 = std::min(th - 1, y + 1);
+        for (int x = 0; x < tw; ++x) {
             if (!row[x])
                 continue;
-            for (int dy = std::max(0, y - 1); dy <= std::min(target.height() - 1, y + 1); ++dy) {
-                QRgb* d = reinterpret_cast<QRgb*>(fat.scanLine(dy));
-                for (int dx = std::max(0, x - 1); dx <= std::min(target.width() - 1, x + 1); ++dx)
+            const int x0 = std::max(0, x - 1), x1 = std::min(tw - 1, x + 1);
+            for (int dy = y0; dy <= y1; ++dy) {
+                QRgb* d = fatRows[dy];
+                for (int dx = x0; dx <= x1; ++dx)
                     d[dx] = mark;
             }
         }
@@ -146,8 +153,13 @@ QImage diffMask(const QImage& a, const QImage& b, qint64* differing)
                 *differing = -1;
             return mask;
         }
-        const QImage A = a.isNull() ? a : a.convertToFormat(QImage::Format_ARGB32);
-        const QImage B = b.isNull() ? b : b.convertToFormat(QImage::Format_ARGB32);
+        const QImage A = (a.isNull() || a.format() == QImage::Format_ARGB32) ? a : a.convertToFormat(QImage::Format_ARGB32);
+        const QImage B = (b.isNull() || b.format() == QImage::Format_ARGB32) ? b : b.convertToFormat(QImage::Format_ARGB32);
+        if ((!a.isNull() && A.isNull()) || (!b.isNull() && B.isNull())) {
+            if (differing)
+                *differing = -1;
+            return QImage();
+        }
         const QRgb mark = qPremultiply(qRgba(255, 45, 149, 170));
         for (int y = 0; y < box.height(); ++y) {
             const QRgb* pa = y < A.height() ? reinterpret_cast<const QRgb*>(A.constScanLine(y)) : nullptr;
@@ -361,13 +373,20 @@ void ImageCompare::resizeEvent(QResizeEvent* e)
         emit zoomChanged();
 }
 
+void ImageCompare::scrollContentsBy(int, int)
+{
+    viewport()->update();
+}
+
 void ImageCompare::changeEvent(QEvent* e)
 {
     QAbstractScrollArea::changeEvent(e);
-    if (e->type() == QEvent::FontChange || e->type() == QEvent::ApplicationFontChange)
+    if (e->type() == QEvent::FontChange || e->type() == QEvent::ApplicationFontChange) {
         refreshMetrics();
-    else if (e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange)
+    } else if (e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange) {
+        m_checkerValid = false;
         viewport()->update();
+    }
 }
 
 void ImageCompare::paintCaption(QPainter& p, const QRect& r, const ImagePane& pane)
@@ -391,6 +410,17 @@ void ImageCompare::paintEvent(QPaintEvent*)
     const int vw = viewport()->width(), vh = viewport()->height();
     p.fillRect(viewport()->rect(), t.base);
     const qreal dpr = devicePixelRatioF();
+    if (m_lastDpr > 0 && !qFuzzyCompare(dpr, m_lastDpr)) {
+        m_lastDpr = dpr;
+        invalidateCaches();
+        QTimer::singleShot(0, this, [this] {
+            updateScrollBars();
+            if (m_fit)
+                emit zoomChanged();
+        });
+    } else {
+        m_lastDpr = dpr;
+    }
     const qreal z = zoom();
     const qreal sc = z / dpr;
     const bool shrunk = z < 0.9999;
@@ -413,36 +443,54 @@ void ImageCompare::paintEvent(QPaintEvent*)
         const QPoint topLeft(area.left() + int(o.x()), area.top() + int(o.y()));
         const QSize size(std::max(1, qRound(pane.image.width() * sc)), std::max(1, qRound(pane.image.height() * sc)));
         const QRect dst(topLeft, size);
-        if (pane.image.hasAlphaChannel()) { // transparency shows as a checker board
-            QImage tile(16, 16, QImage::Format_RGB32);
-            tile.fill(mix(t.base, t.text, 0.06));
-            const QColor dark = mix(t.base, t.text, 0.14);
-            for (int y = 0; y < 16; ++y)
-                for (int x = 0; x < 16; ++x)
-                    if ((x < 8) != (y < 8))
-                        tile.setPixelColor(x, y, dark);
+        const QRect vis = dst.intersected(area);
+        if (pane.image.hasAlphaChannel() && !vis.isEmpty()) { // transparency shows as a checker board
+            if (!m_checkerValid || m_checkerDark != t.dark) {
+                QImage tile(16, 16, QImage::Format_RGB32);
+                tile.fill(mix(t.base, t.text, 0.06));
+                const QColor dark = mix(t.base, t.text, 0.14);
+                QPainter tp(&tile);
+                tp.fillRect(0, 8, 8, 8, dark);
+                tp.fillRect(8, 0, 8, 8, dark);
+                m_checkerBrush = QBrush(tile);
+                m_checkerDark = t.dark;
+                m_checkerValid = true;
+            }
             p.setBrushOrigin(dst.topLeft());
-            p.fillRect(dst, QBrush(tile));
+            p.fillRect(vis, m_checkerBrush);
         }
-        if (shrunk && qint64(size.width()) * size.height() <= kCachePixels) {
+        const qint64 physPixels = qint64(std::max(1, qRound(size.width() * dpr))) * std::max(1, qRound(size.height() * dpr));
+        if (shrunk && physPixels <= kCachePixels) {
             p.drawImage(dst.topLeft(), scaledImage(side, size));
-        } else {
+        } else if (!vis.isEmpty()) {
             p.setRenderHint(QPainter::SmoothPixmapTransform, shrunk); // magnified: square pixels
-            p.drawImage(dst, pane.image);
+            const qreal invX = pane.image.width() / qreal(size.width());
+            const qreal invY = pane.image.height() / qreal(size.height());
+            const QRectF srcRect((vis.left() - dst.left()) * invX, (vis.top() - dst.top()) * invY,
+                                 vis.width() * invX, vis.height() * invY);
+            p.drawImage(QRectF(vis), pane.image, srcRect);
         }
         if (m_mark && !m_mask.isNull()) {
             const QSize ms(std::max(1, qRound(m_mask.width() * sc)), std::max(1, qRound(m_mask.height() * sc)));
-            if (shrunk && qint64(ms.width()) * ms.height() <= kCachePixels) {
+            const QRect mDst(topLeft, ms);
+            const QRect mVis = mDst.intersected(area);
+            const qint64 maskPhys = qint64(std::max(1, qRound(ms.width() * dpr))) * std::max(1, qRound(ms.height() * dpr));
+            if (shrunk && maskPhys <= kCachePixels) {
                 p.drawImage(topLeft, scaledMask(ms));
-            } else {
+            } else if (!mVis.isEmpty()) {
                 p.setRenderHint(QPainter::SmoothPixmapTransform, false);
-                p.drawImage(QRect(topLeft, ms), m_mask);
+                const qreal invX = m_mask.width() / qreal(ms.width());
+                const qreal invY = m_mask.height() / qreal(ms.height());
+                const QRectF srcRect((mVis.left() - mDst.left()) * invX, (mVis.top() - mDst.top()) * invY,
+                                     mVis.width() * invX, mVis.height() * invY);
+                p.drawImage(QRectF(mVis), m_mask, srcRect);
             }
         }
         p.setRenderHint(QPainter::SmoothPixmapTransform, false);
         p.setPen(t.border);
         p.setBrush(Qt::NoBrush);
-        p.drawRect(dst.adjusted(-1, -1, 0, 0));
+        if (!vis.isEmpty())
+            p.drawRect(dst.adjusted(-1, -1, 0, 0).intersected(area.adjusted(-2, -2, 2, 2)));
         p.restore();
     }
     p.setPen(t.border);
@@ -649,6 +697,7 @@ void ImageDiffView::showMessage(const QString& path, const QString& text)
     m_canImages = m_canHex = false;
     m_pair = BlobPair();
     m_hexReady = false;
+    m_hex->setData(QByteArray(), QByteArray());
     m_compare->setPanes(ImagePane(), ImagePane());
     m_compare->setMask(QImage());
     m_message->setText(text);
@@ -656,6 +705,8 @@ void ImageDiffView::showMessage(const QString& path, const QString& text)
     updateTitle();
     updateControls();
     updateInfo();
+    if (m_mode == Embedded && m_window && m_window->isVisible())
+        m_window->showMessage(path, text);
 }
 
 // The same version of the file read again.
@@ -676,6 +727,7 @@ void ImageDiffView::setContent(const QString& path, const BlobPair& pair)
     m_pair = pair;
     m_loaded = true;
     m_hexReady = false;
+    m_hex->setData(QByteArray(), QByteArray());
     const BlobData &a = pair.oldSide, &b = pair.newSide;
     m_canImages = !a.image.isNull() || !b.image.isNull();
     const auto readable = [](const BlobData& d) { return !d.present || (d.error.isEmpty() && !d.tooLarge); };
@@ -694,7 +746,7 @@ void ImageDiffView::setContent(const QString& path, const BlobPair& pair)
     }
     showPage();
     // an open comparison window follows the file shown here
-    if (m_mode == Embedded && m_window && m_window->isVisible() && !m_window->isMinimized())
+    if (m_mode == Embedded && m_window && m_window->isVisible())
         m_window->setContent(m_path, m_pair);
 }
 
@@ -705,6 +757,8 @@ bool ImageDiffView::showsHex() const
 
 void ImageDiffView::setShowHex(bool hex)
 {
+    if (hex && !m_canHex)
+        return;
     if (hex)
         m_hexBtn->setChecked(true);
     else
@@ -888,8 +942,11 @@ void ImageDiffView::refreshMetrics()
 void ImageDiffView::changeEvent(QEvent* e)
 {
     QWidget::changeEvent(e);
-    if ((e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange) && m_info) // (m_info: built)
+    if ((e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange) && m_info) { // (m_info: built)
         updateInfo();
+        if (m_mode == Window && testAttribute(Qt::WA_WState_Created))
+            Theme::applyWindowFrame(this);
+    }
 }
 
 void ImageDiffView::keyPressEvent(QKeyEvent* e)

@@ -77,11 +77,15 @@ FileList::FileList(QWidget* parent) : QListView(parent), m_model(new FileListMod
     setEditTriggers(QAbstractItemView::NoEditTriggers);
     setTextElideMode(Qt::ElideMiddle);
     connect(selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex& cur) {
-        if (!m_syncing && cur.isValid())
+        if (!m_syncing && cur.isValid()) {
+            m_emittedOnPress = true;
             emit fileActivated(cur.row());
+        }
     });
     connect(this, &QListView::clicked, this, [this](const QModelIndex& idx) {
-        if (idx.isValid())
+        const bool already = m_emittedOnPress;
+        m_emittedOnPress = false;
+        if (!already && idx.isValid())
             emit fileActivated(idx.row()); // re-click scrolls back to the file
     });
 }
@@ -110,7 +114,8 @@ void FileList::setCurrentFile(int row)
 void FileList::refreshMetrics()
 {
     // uniform item sizes cache the first row's hint: force a relayout
-    m_model->layoutChanged();
+    emit m_model->layoutAboutToBeChanged();
+    emit m_model->layoutChanged();
     doItemsLayout();
     viewport()->update();
 }
@@ -118,8 +123,14 @@ void FileList::refreshMetrics()
 void FileList::changeEvent(QEvent* e)
 {
     QListView::changeEvent(e);
-    if (e->type() == QEvent::FontChange)
+    if (e->type() == QEvent::FontChange || e->type() == QEvent::ApplicationFontChange)
         refreshMetrics();
+}
+
+void FileList::mousePressEvent(QMouseEvent* e)
+{
+    m_emittedOnPress = false;
+    QListView::mousePressEvent(e);
 }
 
 void FileList::contextMenuEvent(QContextMenuEvent* e)
@@ -154,8 +165,12 @@ QSize FileDelegate::sizeHint(const QStyleOptionViewItem& opt, const QModelIndex&
 
 void FileDelegate::paint(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& index) const
 {
+    if (!index.isValid())
+        return;
     const Theme& t = Theme::current();
     const auto* model = static_cast<const FileListModel*>(index.model());
+    if (!model || index.row() < 0 || index.row() >= model->count())
+        return;
     const FileEntry& f = model->at(index.row());
     const QRect r = opt.rect;
     const bool selected = opt.state & QStyle::State_Selected;

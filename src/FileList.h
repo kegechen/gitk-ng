@@ -37,12 +37,14 @@ signals:
 
 protected:
     void changeEvent(QEvent* e) override;
+    void mousePressEvent(QMouseEvent* e) override;
     void contextMenuEvent(QContextMenuEvent* e) override;
 
 private:
     FileListModel* m_model;
     QString m_root;
     bool m_syncing = false;
+    bool m_emittedOnPress = false;
 };
 
 class FileDelegate : public QStyledItemDelegate {

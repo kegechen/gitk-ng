@@ -93,7 +93,8 @@ static QString unquote(const QByteArray& s)
         case '"': out += '"'; break;
         case '\\': out += '\\'; break;
         default:
-            if (c >= '0' && c <= '7' && i + 2 < s.size()) {
+            if (c >= '0' && c <= '7' && i + 2 < s.size() - 1 && s[i + 1] >= '0' && s[i + 1] <= '7' &&
+                s[i + 2] >= '0' && s[i + 2] <= '7') {
                 const int v = (c - '0') * 64 + (s[i + 1] - '0') * 8 + (s[i + 2] - '0');
                 out += char(v);
                 i += 2;
@@ -115,9 +116,19 @@ static QString stripAB(const QString& p)
 static QString pathFromDiffGit(const QByteArray& s)
 {
     if (s.startsWith('"')) {
-        // "a/x" "b/y" or "a/x" b/y
-        const qsizetype close = s.indexOf('"', 1);
-        if (close > 0 && close + 2 <= s.size()) {
+        // "a/x" "b/y" or "a/x" b/y (skipping escaped quotes inside the first token)
+        qsizetype close = -1;
+        for (qsizetype i = 1; i < s.size(); ++i) {
+            if (s[i] == '\\') {
+                ++i;
+                continue;
+            }
+            if (s[i] == '"') {
+                close = i;
+                break;
+            }
+        }
+        if (close > 0 && close + 2 <= s.size() && s[close + 1] == ' ') {
             const QByteArray second = s.mid(close + 2);
             return stripAB(unquote(second));
         }
@@ -126,10 +137,16 @@ static QString pathFromDiffGit(const QByteArray& s)
     const qsizetype L = s.size();
     if (L % 2 == 1) {
         const qsizetype half = (L - 1) / 2;
-        const QByteArray a = s.left(half), b = s.mid(half + 1);
-        if (a.size() > 2 && a.mid(2) == b.mid(2))
-            return QString::fromUtf8(b.mid(2));
+        if (s[half] == ' ') {
+            const QByteArray a = s.left(half), b = s.mid(half + 1);
+            if (a.size() > 2 && a.startsWith("a/") && b.startsWith("b/") && a.mid(2) == b.mid(2))
+                return QString::fromUtf8(b.mid(2));
+        }
     }
+    // left unquoted, right quoted: a/old "b/new\tname"
+    const qsizetype qpos = s.indexOf(" \"b/");
+    if (qpos > 0)
+        return stripAB(unquote(s.mid(qpos + 1)));
     const qsizetype i = s.indexOf(" b/");
     if (i > 0)
         return QString::fromUtf8(s.mid(i + 3));
@@ -139,10 +156,21 @@ static QString pathFromDiffGit(const QByteArray& s)
 static QString clip(QString s, int maxLen)
 {
     if (s.size() > maxLen) {
-        s.truncate(maxLen);
+        int cut = maxLen;
+        if (cut > 0 && s.at(cut - 1).isHighSurrogate())
+            --cut;
+        s.truncate(cut);
         s += QStringLiteral(" …");
     }
     return s;
+}
+
+static QByteArray stripDiffHeaderTab(const QByteArray& raw)
+{
+    // Git escapes literal tabs inside C-quoted paths as `\t`, so any literal 0x09 byte is the
+    // trailing separator Git appends after spaced filenames (whether quoted or unquoted).
+    const qsizetype tab = raw.indexOf('\t');
+    return tab >= 0 ? raw.left(tab) : raw;
 }
 
 void parseDiff(const QByteArray& patch, qsizetype from, ParsedDiff& out, int maxLines, int maxLineLen)
@@ -233,46 +261,50 @@ void parseDiff(const QByteArray& patch, qsizetype from, ParsedDiff& out, int max
         FileEntry& f = out.files[size_t(fileIdx)];
 
         if (startsWith(p, n, "@@")) {
-            emitHeader();
-            inHunk = true;
             int ats = 0;
             while (ats < n && p[ats] == '@')
                 ++ats;
-            nParents = std::max(1, ats - 1);
-            // parse "-a,b ... +c,d"
-            qsizetype i = ats;
-            bool gotOld = false;
-            while (i < n) {
-                while (i < n && p[i] == ' ')
-                    ++i;
-                if (i >= n || p[i] == '@')
-                    break;
-                const char sign = p[i++];
-                qsizetype j = i;
-                while (j < n && p[j] >= '0' && p[j] <= '9')
-                    ++j;
-                const int v = QByteArray::fromRawData(p + i, j - i).toInt();
-                if (sign == '-' && !gotOld) {
-                    oldNo = v;
-                    gotOld = true;
-                } else if (sign == '+') {
-                    newNo = v;
+            if (ats >= 2 && ats < n && p[ats] == ' ') {
+                emitHeader();
+                inHunk = true;
+                oldNo = 0;
+                newNo = 0;
+                nParents = std::max(1, ats - 1);
+                // parse "-a,b ... +c,d"
+                qsizetype i = ats;
+                bool gotOld = false;
+                while (i < n) {
+                    while (i < n && p[i] == ' ')
+                        ++i;
+                    if (i >= n || p[i] == '@')
+                        break;
+                    const char sign = p[i++];
+                    qsizetype j = i;
+                    while (j < n && p[j] >= '0' && p[j] <= '9')
+                        ++j;
+                    const int v = QByteArray::fromRawData(p + i, j - i).toInt();
+                    if (sign == '-' && !gotOld) {
+                        oldNo = v;
+                        gotOld = true;
+                    } else if (sign == '+') {
+                        newNo = v;
+                    }
+                    while (j < n && p[j] != ' ')
+                        ++j;
+                    i = j;
                 }
-                while (j < n && p[j] != ' ')
-                    ++j;
-                i = j;
-            }
-            if (!room()) {
-                push(DiffLine());
+                if (!room()) {
+                    push(DiffLine());
+                    continue;
+                }
+                DiffLine l;
+                l.kind = LkHunk;
+                l.file = fileIdx;
+                l.text = clip(expandTabs(decode(p, n)), maxLineLen);
+                l.cols = visualColumns(l.text);
+                push(std::move(l));
                 continue;
             }
-            DiffLine l;
-            l.kind = LkHunk;
-            l.file = fileIdx;
-            l.text = clip(expandTabs(decode(p, n)), maxLineLen);
-            l.cols = visualColumns(l.text);
-            push(std::move(l));
-            continue;
         }
 
         if (!inHunk) {
@@ -280,7 +312,7 @@ void parseDiff(const QByteArray& patch, qsizetype from, ParsedDiff& out, int max
             if (startsWith(p, n, "index "))
                 continue;
             if (startsWith(p, n, "--- ")) {
-                const QString o = unquote(line.mid(4));
+                const QString o = unquote(stripDiffHeaderTab(line.mid(4)));
                 if (o == QLatin1String("/dev/null")) {
                     if (f.status == u'M')
                         f.status = QLatin1Char('A');
@@ -290,7 +322,7 @@ void parseDiff(const QByteArray& patch, qsizetype from, ParsedDiff& out, int max
                 continue;
             }
             if (startsWith(p, n, "+++ ")) {
-                const QString nw = unquote(line.mid(4));
+                const QString nw = unquote(stripDiffHeaderTab(line.mid(4)));
                 if (nw == QLatin1String("/dev/null"))
                     f.status = QLatin1Char('D');
                 else
@@ -343,6 +375,10 @@ void parseDiff(const QByteArray& patch, qsizetype from, ParsedDiff& out, int max
             }
             if (startsWith(p, n, "Binary files ") || startsWith(p, n, "GIT binary patch")) {
                 f.binary = true;
+                if (startsWith(p, n, "Binary files /dev/null and ") && f.status == u'M')
+                    f.status = QLatin1Char('A');
+                else if (startsWith(p, n, "Binary files ") && line.endsWith(" and /dev/null differ") && f.status == u'M')
+                    f.status = QLatin1Char('D');
                 meta(QStringLiteral("二进制文件，不显示内容差异"));
                 binarySkip = startsWith(p, n, "GIT binary patch");
                 continue;
@@ -366,7 +402,7 @@ void parseDiff(const QByteArray& patch, qsizetype from, ParsedDiff& out, int max
             continue;
         }
         const int pl = int(std::min<qsizetype>(nParents, n));
-        bool plus = false, minus = false, valid = n > 0;
+        bool plus = false, minus = false, valid = true;
         for (int i = 0; i < pl; ++i) {
             if (p[i] == '+')
                 plus = true;

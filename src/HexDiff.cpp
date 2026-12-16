@@ -167,6 +167,11 @@ void HexDiffView::resizeEvent(QResizeEvent* e)
     updateScrollBars();
 }
 
+void HexDiffView::scrollContentsBy(int, int)
+{
+    viewport()->update();
+}
+
 void HexDiffView::changeEvent(QEvent* e)
 {
     QAbstractScrollArea::changeEvent(e);
@@ -212,10 +217,11 @@ void HexDiffView::paintRow(QPainter& p, const HexDiff::Line& l, int y, int sx)
         return;
     }
 
-    const char* a = m_old.constData() + qsizetype(l.row) * HexDiff::kRowBytes;
-    const char* b = m_new.constData() + qsizetype(l.row) * HexDiff::kRowBytes;
-    const qsizetype la = std::clamp<qsizetype>(std::min(m_old.size(), HexDiff::kMaxCompare) - qsizetype(l.row) * HexDiff::kRowBytes, 0, HexDiff::kRowBytes);
-    const qsizetype lb = std::clamp<qsizetype>(std::min(m_new.size(), HexDiff::kMaxCompare) - qsizetype(l.row) * HexDiff::kRowBytes, 0, HexDiff::kRowBytes);
+    const qsizetype off = qsizetype(l.row) * HexDiff::kRowBytes;
+    const qsizetype la = std::clamp<qsizetype>(std::min(m_old.size(), HexDiff::kMaxCompare) - off, 0, HexDiff::kRowBytes);
+    const qsizetype lb = std::clamp<qsizetype>(std::min(m_new.size(), HexDiff::kMaxCompare) - off, 0, HexDiff::kRowBytes);
+    const char* a = la > 0 ? m_old.constData() + off : nullptr;
+    const char* b = lb > 0 ? m_new.constData() + off : nullptr;
     const bool isOld = l.kind == Kind::Old, isNew = l.kind == Kind::New;
     const char* mine = isNew ? b : a;
     const char* other = isNew ? a : b;
@@ -224,7 +230,7 @@ void HexDiffView::paintRow(QPainter& p, const HexDiff::Line& l, int y, int sx)
     if (isOld || isNew) {
         const QColor fg = isOld ? t.delFg : t.addFg;
         p.fillRect(QRect(0, y, w, m_lineH), isOld ? t.delBg : t.addBg);
-        p.fillRect(QRect(0, y, m_hexX - int(m_charW), m_lineH), isOld ? t.delGutter : t.addGutter);
+        p.fillRect(QRect(-sx, y, m_hexX - int(m_charW), m_lineH), isOld ? t.delGutter : t.addGutter);
         QColor strong = fg;
         strong.setAlpha(t.dark ? 90 : 70);
         const qreal hexX = m_hexX - sx, asciiX = m_asciiX - sx;

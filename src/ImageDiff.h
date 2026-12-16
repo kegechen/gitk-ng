@@ -3,6 +3,7 @@
 #include "BlobLoader.h"
 
 #include <QAbstractScrollArea>
+#include <QBrush>
 #include <QImage>
 #include <QPoint>
 #include <QPointer>
@@ -63,6 +64,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
+    void scrollContentsBy(int dx, int dy) override;
     void changeEvent(QEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
@@ -95,6 +97,10 @@ private:
     bool m_fit = true;
     qreal m_zoom = 1;
     Cache m_cache[2], m_maskCache;
+    qreal m_lastDpr = 0;
+    QBrush m_checkerBrush;
+    bool m_checkerDark = false;
+    bool m_checkerValid = false;
     QFont m_ui, m_bold;
     int m_captionH = 40;
     const int m_pad = 14;
