@@ -135,7 +135,9 @@ private:
     std::vector<CommitInfo> m_commits;
     std::vector<quint32> m_parentPool;
     QHash<QByteArray, quint32> m_idOf;
+    std::vector<QByteArray> m_hashOfId;
     std::vector<qint32> m_rowOfId;
+    QHash<quint32, QVector<quint32>> m_childrenOfId;
     std::vector<Person> m_people;
     QHash<QString, quint32> m_personOf;
     QHash<QByteArray, QVector<RefInfo>> m_refs;

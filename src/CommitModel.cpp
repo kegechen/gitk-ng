@@ -1,6 +1,7 @@
 #include "CommitModel.h"
 
 #include <QDateTime>
+#include <QVarLengthArray>
 #include <algorithm>
 
 // ---------------------------------------------------------------- GraphLayout
@@ -132,7 +133,7 @@ QVariant CommitModel::data(const QModelIndex& index, int role) const
         switch (index.column()) {
         case ColSubject: return c.subject;
         case ColAuthor: return p.name;
-        case ColDate: return c.time ? formatDate(c.time) : QString();
+        case ColDate: return c.isPseudo() ? QString() : formatDate(c.time);
         case ColSha: return c.isPseudo() ? QString() : QString::fromLatin1(c.hash);
         }
     } else if (role == Qt::ToolTipRole) {
@@ -151,7 +152,7 @@ QVariant CommitModel::data(const QModelIndex& index, int role) const
             return tip;
         }
         case ColAuthor: return p.email.isEmpty() ? p.name : QStringLiteral("%1 <%2>").arg(p.name, p.email);
-        case ColDate: return c.time ? QDateTime::fromSecsSinceEpoch(c.time).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss dddd")) : QVariant();
+        case ColDate: return c.isPseudo() ? QVariant() : QVariant(QDateTime::fromSecsSinceEpoch(c.time).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss dddd")));
         case ColSha: return c.isPseudo() ? QVariant() : QVariant(QString::fromLatin1(c.hash));
         }
     }
@@ -173,11 +174,14 @@ QVariant CommitModel::headerData(int section, Qt::Orientation o, int role) const
 
 void CommitModel::clear()
 {
+    const bool hadMatches = m_matchCount > 0;
     beginResetModel();
     m_commits.clear();
-    m_parentPool.clear();
+    m_parentPool.assign(2, 0); // slots [0, 1] reserved for at most two pseudo rows
     m_idOf.clear();
+    m_hashOfId.assign(1, {});
     m_rowOfId.assign(1, -1); // id 0 is the "empty lane" sentinel
+    m_childrenOfId.clear();
     m_people.clear();
     m_personOf.clear();
     m_people.push_back({});
@@ -189,6 +193,8 @@ void CommitModel::clear()
     m_pseudoHead.clear();
     m_final = false;
     endResetModel();
+    if (hadMatches)
+        emit matchesChanged();
 }
 
 quint32 CommitModel::intern(const QByteArray& h)
@@ -198,6 +204,7 @@ quint32 CommitModel::intern(const QByteArray& h)
         return it.value();
     const quint32 id = quint32(m_rowOfId.size());
     m_rowOfId.push_back(-1);
+    m_hashOfId.push_back(h);
     m_idOf.insert(h, id);
     return id;
 }
@@ -222,16 +229,16 @@ void CommitModel::layoutRow(int row, bool final)
     int pc = (c.flags & CfBoundary) ? 0 : c.parentCount;
     if (m_firstParent && pc > 1)
         pc = 1;
-    quint32 ps[64];
-    int n = 0, stubs = 0;
+    QVarLengthArray<quint32, 64> ps;
+    int stubs = 0;
     for (int i = 0; i < pc; ++i) {
         const quint32 p = m_parentPool[c.parentOff + quint32(i)];
         if (final && m_rowOfId[p] < 0)
             ++stubs;
-        else if (n < 64)
-            ps[n++] = p;
+        else
+            ps.push_back(p);
     }
-    m_graph.add(c.id, ps, n, stubs);
+    m_graph.add(c.id, ps.data(), int(ps.size()), stubs);
 }
 
 void CommitModel::relayout(bool final)
@@ -263,8 +270,13 @@ void CommitModel::appendBatch(const std::vector<RawCommit>& batch)
         qsizetype start = 0;
         for (qsizetype i = 0; i <= len; ++i) {
             if (i == len || s[i] == ' ') {
-                if (i > start)
-                    m_parentPool.push_back(intern(QByteArray(s + start, i - start)));
+                if (i > start) {
+                    const quint32 pid = intern(QByteArray(s + start, i - start));
+                    m_parentPool.push_back(pid);
+                    auto& kids = m_childrenOfId[pid];
+                    if (!kids.contains(c.id))
+                        kids.push_back(c.id);
+                }
                 start = i + 1;
             }
         }
@@ -297,12 +309,13 @@ void CommitModel::finishLoading()
     for (const CommitInfo& c : m_commits) {
         if (c.flags & CfBoundary)
             continue;
-        for (quint16 i = 0; i < c.parentCount && !missing; ++i)
+        const quint16 pc = (m_firstParent && c.parentCount > 1) ? quint16(1) : c.parentCount;
+        for (quint16 i = 0; i < pc && !missing; ++i)
             missing = m_rowOfId[m_parentPool[c.parentOff + i]] < 0;
         if (missing)
             break;
     }
-    if (missing || m_firstParent) {
+    if (missing) {
         relayout(true);
         if (!m_commits.empty())
             emit dataChanged(index(0, 0), index(count() - 1, 0));
@@ -319,83 +332,106 @@ void CommitModel::setRefs(QHash<QByteArray, QVector<RefInfo>> refs)
 void CommitModel::setLocalChanges(const QByteArray& headHash, bool staged, bool unstaged)
 {
     // unchanged? (common case on every auto-refresh)
-    const int want = int(staged) + int(unstaged);
+    const int want = headHash.isEmpty() ? 0 : (int(staged) + int(unstaged));
     if (want == m_pseudo && headHash == m_pseudoHead) {
         bool same = true;
-        if (unstaged && !(m_commits[0].flags & CfUnstaged))
+        if (unstaged && want > 0 && !(m_commits[0].flags & CfUnstaged))
             same = false;
-        if (staged && !(m_commits[size_t(m_pseudo - 1)].flags & CfStaged))
+        if (staged && want > 0 && !(m_commits[size_t(m_pseudo - 1)].flags & CfStaged))
             same = false;
         if (same)
             return;
     }
     m_pseudoHead = headHash;
-    if (m_pseudo > 0) {
-        beginRemoveRows({}, 0, m_pseudo - 1);
-        for (int i = 0; i < m_pseudo; ++i)
-            m_rowOfId[m_commits[size_t(i)].id] = -1;
-        m_commits.erase(m_commits.begin(), m_commits.begin() + m_pseudo);
-        if (m_match.size() >= size_t(m_pseudo))
-            m_match.erase(m_match.begin(), m_match.begin() + m_pseudo);
-        m_pseudo = 0;
+
+    std::vector<CommitInfo> rows;
+    if (!headHash.isEmpty()) {
+        const quint32 headId = intern(headHash);
+        if (unstaged) {
+            CommitInfo c;
+            c.hash = QByteArrayLiteral("::unstaged");
+            c.subject = QStringLiteral("本地未暂存的修改（工作区）");
+            c.id = intern(c.hash);
+            c.flags = CfUnstaged;
+            rows.push_back(c);
+        }
+        if (staged) {
+            CommitInfo c;
+            c.hash = QByteArrayLiteral("::staged");
+            c.subject = QStringLiteral("已暂存、尚未提交的修改（索引）");
+            c.id = intern(c.hash);
+            c.flags = CfStaged;
+            rows.push_back(c);
+        }
+        if (m_parentPool.size() < 2)
+            m_parentPool.resize(2, 0);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            rows[i].parentOff = quint32(i); // reuse reserved slots [0, 1]
+            m_parentPool[i] = i + 1 < rows.size() ? rows[i + 1].id : headId;
+            rows[i].parentCount = 1;
+        }
+    }
+
+    const int oldK = m_pseudo;
+    const int newK = int(rows.size());
+    const bool hadUnstaged = oldK > 0 && (m_commits[0].flags & CfUnstaged);
+    const bool hadStaged = oldK > 0 && (m_commits[size_t(oldK - 1)].flags & CfStaged);
+    for (int i = 0; i < oldK; ++i)
+        m_rowOfId[m_commits[size_t(i)].id] = -1;
+
+    if (newK < oldK) {
+        // When removing only ::unstaged above a remaining ::staged row, remove row 0 so selection
+        // stays on ::staged instead of shifting onto the deleted row's slot.
+        const bool removeFront = (oldK == 2 && newK == 1 && hadUnstaged && hadStaged && staged && !unstaged);
+        const int r0 = removeFront ? 0 : newK;
+        const int r1 = removeFront ? 0 : oldK - 1;
+        beginRemoveRows({}, r0, r1);
+        m_commits.erase(m_commits.begin() + r0, m_commits.begin() + r1 + 1);
+        for (int i = 0; i < newK; ++i)
+            m_commits[size_t(i)] = std::move(rows[size_t(i)]);
+        if (m_match.size() >= size_t(oldK))
+            m_match.erase(m_match.begin() + r0, m_match.begin() + r1 + 1);
+        m_pseudo = newK;
         for (int r = 0; r < int(m_commits.size()); ++r)
             m_rowOfId[m_commits[size_t(r)].id] = r;
         relayout(m_final);
         endRemoveRows();
-        if (!m_commits.empty())
-            emit dataChanged(index(0, 0), index(count() - 1, 0));
+    } else if (newK > oldK) {
+        const bool insertFront = (oldK == 1 && newK == 2 && !hadUnstaged && hadStaged && staged && unstaged);
+        const int i0 = insertFront ? 0 : oldK;
+        const int add = newK - oldK;
+        beginInsertRows({}, i0, i0 + add - 1);
+        m_commits.insert(m_commits.begin() + i0, size_t(add), CommitInfo{});
+        for (int i = 0; i < newK; ++i)
+            m_commits[size_t(i)] = std::move(rows[size_t(i)]);
+        if (m_search.mode != SearchSpec::None)
+            m_match.insert(m_match.begin() + i0, size_t(add), quint8(0));
+        m_pseudo = newK;
+        for (int r = 0; r < int(m_commits.size()); ++r)
+            m_rowOfId[m_commits[size_t(r)].id] = r;
+        relayout(m_final);
+        endInsertRows();
+    } else if (newK > 0) {
+        for (int i = 0; i < newK; ++i) {
+            m_commits[size_t(i)] = std::move(rows[size_t(i)]);
+            m_rowOfId[m_commits[size_t(i)].id] = i;
+        }
+        relayout(m_final);
     }
-    if (headHash.isEmpty())
-        return;
-    std::vector<CommitInfo> rows;
-    const quint32 headId = intern(headHash);
-    if (unstaged) {
-        CommitInfo c;
-        c.hash = QByteArrayLiteral("::unstaged");
-        c.subject = QStringLiteral("本地未暂存的修改（工作区）");
-        c.id = intern(c.hash);
-        c.flags = CfUnstaged;
-        rows.push_back(c);
-    }
-    if (staged) {
-        CommitInfo c;
-        c.hash = QByteArrayLiteral("::staged");
-        c.subject = QStringLiteral("已暂存、尚未提交的修改（索引）");
-        c.id = intern(c.hash);
-        c.flags = CfStaged;
-        rows.push_back(c);
-    }
-    if (rows.empty())
-        return;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        rows[i].parentOff = quint32(m_parentPool.size());
-        m_parentPool.push_back(i + 1 < rows.size() ? rows[i + 1].id : headId);
-        rows[i].parentCount = 1;
-    }
-    const int k = int(rows.size());
-    beginInsertRows({}, 0, k - 1);
-    m_commits.insert(m_commits.begin(), rows.begin(), rows.end());
-    m_pseudo = k;
-    for (int r = 0; r < int(m_commits.size()); ++r)
-        m_rowOfId[m_commits[size_t(r)].id] = r;
-    if (m_search.mode != SearchSpec::None)
-        m_match.insert(m_match.begin(), size_t(k), quint8(0));
-    relayout(m_final);
-    endInsertRows();
-    emit dataChanged(index(0, 0), index(count() - 1, 0));
+    if (!m_commits.empty())
+        emit dataChanged(index(0, 0), index(count() - 1, 0));
 }
 
 QVector<QByteArray> CommitModel::parentHashes(int row) const
 {
     QVector<QByteArray> out;
+    if (row < 0 || row >= count())
+        return out;
     const CommitInfo& c = at(row);
     for (quint16 i = 0; i < c.parentCount; ++i) {
         const quint32 id = m_parentPool[c.parentOff + i];
-        const qint32 r = m_rowOfId[id];
-        if (r >= 0)
-            out << m_commits[size_t(r)].hash;
-        else
-            out << m_idOf.key(id);
+        if (id < m_hashOfId.size())
+            out << m_hashOfId[id];
     }
     return out;
 }
@@ -406,7 +442,8 @@ QVector<int> CommitModel::childRows(int row) const
     if (row < 0 || row >= count())
         return out;
     const quint32 id = at(row).id;
-    for (int r = 0; r < row; ++r) {
+    // Check pseudo rows first (at most 2, positioned at the top)
+    for (int r = 0; r < m_pseudo && r < row; ++r) {
         const CommitInfo& c = m_commits[size_t(r)];
         for (quint16 i = 0; i < c.parentCount; ++i) {
             if (m_parentPool[c.parentOff + i] == id) {
@@ -415,6 +452,15 @@ QVector<int> CommitModel::childRows(int row) const
             }
         }
     }
+    auto it = m_childrenOfId.constFind(id);
+    if (it != m_childrenOfId.constEnd()) {
+        for (quint32 cid : it.value()) {
+            const qint32 cr = cid < m_rowOfId.size() ? m_rowOfId[cid] : -1;
+            if (cr >= m_pseudo && cr < row)
+                out << cr;
+        }
+    }
+    std::sort(out.begin(), out.end());
     return out;
 }
 
@@ -426,12 +472,22 @@ int CommitModel::rowOf(const QByteArray& hash) const
     return m_rowOfId[it.value()];
 }
 
+static bool isHexString(const QString& s)
+{
+    for (QChar ch : s) {
+        const char16_t c = ch.unicode();
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return !s.isEmpty();
+}
+
 int CommitModel::findPrefix(const QString& prefix) const
 {
-    const QByteArray p = prefix.toLatin1().toLower();
-    if (p.size() < 4)
+    if (prefix.size() < 4 || !isHexString(prefix))
         return -1;
-    for (int r = 0; r < count(); ++r)
+    const QByteArray p = prefix.toLatin1().toLower();
+    for (int r = m_pseudo; r < count(); ++r)
         if (m_commits[size_t(r)].hash.startsWith(p))
             return r;
     return -1;
@@ -446,16 +502,6 @@ const QVector<RefInfo>* CommitModel::refsAt(int row) const
 }
 
 // ---------------------------------------------------------------- search
-
-static bool isHexString(const QString& s)
-{
-    for (QChar ch : s) {
-        const char16_t c = ch.unicode();
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
-            return false;
-    }
-    return !s.isEmpty();
-}
 
 bool CommitModel::computeMatch(int row) const
 {
@@ -482,6 +528,15 @@ bool CommitModel::computeMatch(int row) const
                     found = true;
                     break;
                 }
+                for (const QString& rm : r.remotes) {
+                    if (rm.contains(t, Qt::CaseInsensitive) ||
+                        (rm + QLatin1Char('/') + r.name).contains(t, Qt::CaseInsensitive)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
+                    break;
             }
         }
         if (!found)
