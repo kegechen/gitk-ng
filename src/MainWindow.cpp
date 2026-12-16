@@ -58,12 +58,87 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#endif
+
+#ifdef Q_OS_WIN
+// Watches top-level git directories with FindFirstChangeNotificationW so we never hold handles on
+// transient nested ref directories like `.git/refs/heads/feature` (which causes QFileSystemWatcher
+// to emit QCRITICAL "Access denied" when git removes empty directories on branch delete) and also
+// automatically notices newly created subdirectories under `refs/`.
+class WinDirWatcher {
+public:
+    WinDirWatcher(const QString& gitDir, const QString& commonDir, std::function<void()> onChange)
+        : m_onChange(std::move(onChange))
+    {
+        m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_stop)
+            return;
+        auto add = [&](const QString& path, bool subtree) {
+            if (path.isEmpty() || !QFileInfo(path).isDir())
+                return;
+            const QString native = QDir::toNativeSeparators(QDir::cleanPath(path));
+            const DWORD flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            HANDLE h = FindFirstChangeNotificationW(reinterpret_cast<LPCWSTR>(native.utf16()), subtree ? TRUE : FALSE, flags);
+            if (h && h != INVALID_HANDLE_VALUE)
+                m_handles.push_back(h);
+        };
+        add(gitDir, false);
+        if (commonDir != gitDir)
+            add(commonDir, false);
+        add(commonDir + QStringLiteral("/refs"), true);
+        if (m_handles.empty())
+            return;
+        m_thread = std::thread([this] { run(); });
+    }
+
+    ~WinDirWatcher()
+    {
+        if (m_stop)
+            SetEvent(m_stop);
+        if (m_thread.joinable())
+            m_thread.join();
+        for (HANDLE h : m_handles)
+            FindCloseChangeNotification(h);
+        if (m_stop)
+            CloseHandle(m_stop);
+    }
+
+private:
+    void run()
+    {
+        std::vector<HANDLE> waitList;
+        waitList.reserve(m_handles.size() + 1);
+        waitList.push_back(m_stop);
+        for (HANDLE h : m_handles)
+            waitList.push_back(h);
+        while (waitList.size() > 1) {
+            const DWORD r = WaitForMultipleObjects(DWORD(waitList.size()), waitList.data(), FALSE, INFINITE);
+            if (r == WAIT_OBJECT_0 || r == WAIT_FAILED)
+                break;
+            if (r > WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + waitList.size()) {
+                const size_t idx = size_t(r - WAIT_OBJECT_0);
+                if (m_onChange)
+                    m_onChange();
+                if (!FindNextChangeNotification(waitList[idx]))
+                    waitList.erase(waitList.begin() + ptrdiff_t(idx));
+            }
+        }
+    }
+
+    HANDLE m_stop = nullptr;
+    std::vector<HANDLE> m_handles;
+    std::function<void()> m_onChange;
+    std::thread m_thread;
+};
 #endif
 
 namespace {
@@ -520,8 +595,9 @@ RepoInfo RepoInfo::discover(const QString& start)
 
 quint32 repoKey(const QString& root)
 {
-    quint32 h = 2166136261u; // FNV-1a over the case-folded path
-    const QString s = QDir::cleanPath(root).toLower();
+    quint32 h = 2166136261u; // FNV-1a over the canonical case-folded path
+    const QString canon = QFileInfo(root).canonicalFilePath();
+    const QString s = QDir::cleanPath(canon.isEmpty() ? root : canon).toLower();
     for (QChar c : s) {
         h ^= c.unicode();
         h *= 16777619u;
@@ -641,7 +717,7 @@ MainWindow::MainWindow(const LaunchOptions& opts) : m_opts(opts), m_dir(opts.rep
     m_diffTimer.setInterval(8);
     connect(&m_diffTimer, &QTimer::timeout, this, &MainWindow::requestDiffForCurrent);
     m_searchTimer.setSingleShot(true);
-    connect(&m_searchTimer, &QTimer::timeout, this, &MainWindow::runSearch);
+    connect(&m_searchTimer, &QTimer::timeout, this, [this] { runSearch(true); });
     m_checkTimer.setSingleShot(true);
     connect(&m_checkTimer, &QTimer::timeout, this, &MainWindow::checkForChanges);
     m_flashTimer.setSingleShot(true);
@@ -667,15 +743,27 @@ MainWindow::MainWindow(const LaunchOptions& opts) : m_opts(opts), m_dir(opts.rep
 MainWindow::~MainWindow()
 {
     delete m_zoomBubble; // its closed() would reach this half-destroyed window
+#ifdef Q_OS_WIN
+    delete m_winWatcher;
+    m_winWatcher = nullptr;
+#endif
     // Pending Git::runAsync processes are our children: ~QWidget would delete them after our
     // members are gone, and ~QProcess emits finished() into the half-destroyed window.
     for (QProcess* p : findChildren<QProcess*>(Qt::FindDirectChildrenOnly)) {
         p->disconnect();
-        p->kill();
+        Git::killTree(p);
         p->waitForFinished(1000); // else ~QProcess warns, and waits anyway
     }
     if (m_logLoader)
         m_logLoader->cancel();
+    if (m_loader)
+        m_loader->cancel();
+    if (m_blobs)
+        m_blobs->cancel();
+    while (m_busyCursors > 0) {
+        QApplication::restoreOverrideCursor();
+        --m_busyCursors;
+    }
 #ifdef Q_OS_WIN
     if (testAttribute(Qt::WA_WState_Created) && QGuiApplication::platformName() == QLatin1String("windows"))
         RemovePropW(reinterpret_cast<HWND>(winId()), L"gitk-ng.repo");
@@ -850,11 +938,7 @@ QWidget* MainWindow::buildTopBar()
             tip += QStringLiteral("\n链接工作树，主仓库：") + QDir::toNativeSeparators(QFileInfo(m_opts.repo.commonDir).absolutePath());
         path->setToolTip(tip + QStringLiteral("\n点击：复制路径 / 在资源管理器中打开 / 本仓库的工作树"));
     }
-    path->onClick = [this] {
-        QMenu menu(this);
-        fillRepoMenu(&menu);
-        menu.exec(m_repoLabel->mapToGlobal(QPoint(0, m_repoLabel->height() + 2)));
-    };
+    path->onClick = [this] { openRepoMenu(); };
     h->addWidget(path, 1); // the room the others leave, up to its whole width
     m_branchChip = dropButton(bar, QString());
     m_branchChip->setObjectName(QStringLiteral("branchChip"));
@@ -979,8 +1063,14 @@ QWidget* MainWindow::buildTopBar()
     h->addWidget(m_zoomBtn);
     m_refreshBtn = glyphButton(bar, GRefresh, QStringLiteral("刷新并更新当前分支（git pull --rebase --autostash）"));
     connect(m_refreshBtn, &QToolButton::clicked, this, [this] {
-        reload(true);
-        startPull();
+        if (writeBusy()) {
+            flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+            return;
+        }
+        if (m_detached)
+            reload(true);
+        else
+            startPull();
     });
     h->addWidget(m_refreshBtn);
     m_themeBtn = glyphButton(bar, GMoon, QStringLiteral("切换深色 / 浅色主题"));
@@ -1109,7 +1199,7 @@ QWidget* MainWindow::buildDiffBar()
     m_wsBtn->setChecked(m_ignoreWs);
     connect(m_wsBtn, &QToolButton::toggled, this, [this](bool on) {
         m_ignoreWs = on;
-        requestDiffForCurrent();
+        refreshActiveDiff();
     });
     h->addWidget(m_wsBtn);
 
@@ -1124,7 +1214,7 @@ QWidget* MainWindow::buildDiffBar()
         connect(a, &QAction::triggered, this, [this, n] {
             m_context = n;
             m_ctxBtn->setText(n >= 100000 ? QStringLiteral("上下文：全文") : QStringLiteral("上下文：%1 行").arg(n));
-            requestDiffForCurrent();
+            refreshActiveDiff();
         });
     }
     m_ctxBtn->setMenu(menu);
@@ -1230,8 +1320,21 @@ void MainWindow::saveSettings()
 void MainWindow::applyTheme()
 {
     const bool dark = m_themeMode == ThemeMode::System ? Theme::systemPrefersDark() : m_themeMode == ThemeMode::Dark;
-    if (dark != Theme::current().dark)
+    const bool changed = dark != Theme::current().dark;
+    if (changed)
         Theme::apply(dark);
+    if (changed) {
+        for (QWidget* top : QApplication::topLevelWidgets())
+            if (auto* w = qobject_cast<MainWindow*>(top))
+                w->applyThemeChrome();
+    } else {
+        applyThemeChrome();
+    }
+}
+
+void MainWindow::applyThemeChrome()
+{
+    const bool dark = Theme::current().dark;
     Theme::applyWindowFrame(this);
     for (int i = 0; i < 3; ++i)
         if (m_themeActs[i])
@@ -1507,9 +1610,13 @@ void MainWindow::reload(bool keepSelection)
         m_userMoved = false;
     }
     if (m_logLoader) {
-        m_logLoader->cancel();
-        m_logLoader->deleteLater();
+        m_logLoader->abandon();
+        m_logLoader = nullptr;
     }
+    Git::cancel(m_checkProc);
+    Git::cancel(m_searchProc);
+    m_searchBusy = false;
+    m_bodySearchBusy = false;
     const int gen = ++m_loadGen;
     m_clearOnFirstBatch = m_model->count() > 0;
     if (!m_clearOnFirstBatch)
@@ -1536,6 +1643,8 @@ void MainWindow::reload(bool keepSelection)
     loader->start();
     loadRefs();
     loadStatus(false);
+    if (m_search && !m_search->text().trimmed().isEmpty())
+        runSearch(false);
     if (m_status)
         setBaseStatus(QStringLiteral("正在加载…"));
 }
@@ -1766,6 +1875,48 @@ void MainWindow::loadStatus(bool fromCheck)
             QByteArray oid;
             QString head;
             bool staged = false, unstaged = false;
+            auto applyStatus = [this, gen, fromCheck](const QByteArray& oid, const QString& head, bool staged, bool unstaged) {
+                if (gen != m_loadGen)
+                    return;
+                const bool wasReady = m_statusReady;
+                const bool headMoved = wasReady && oid != m_headHash;
+                const bool detached = head == QLatin1String("(detached)");
+                const bool detachChanged = detached != m_detached || headMoved;
+                m_headHash = oid;
+                m_headName = head;
+                m_detached = detached;
+                m_hasStaged = staged;
+                m_hasUnstaged = unstaged;
+                m_statusReady = true;
+                if (previewing() && !m_preview.remote && !detached && head == m_preview.name) {
+                    exitBranchPreview(true);
+                    return;
+                }
+                if (m_list)
+                    m_list->setHeadHash(oid);
+                if (!m_clearOnFirstBatch) {
+                    m_model->setLocalChanges(previewing() ? QByteArray() : oid, staged, unstaged);
+                    if (m_refsReady && detachChanged)
+                        applyRefs();
+                }
+                if (m_list)
+                    m_list->viewport()->update();
+                updateWindowTitle();
+                if (previewing()) // names the branch the work tree is on
+                    updatePreviewBar();
+                if (headMoved && m_logDone && !oid.isEmpty() && m_model->rowOf(oid) < 0) {
+                    reload(true);
+                    return;
+                }
+                trySelectPending();
+                if (m_logDone)
+                    fallbackSelect();
+                const int row = currentRow();
+                if (fromCheck && row >= 0 && m_model->at(row).isPseudo()) {
+                    m_shownKey.clear();
+                    requestDiffForCurrent();
+                }
+            };
             if (r.ok()) {
                 for (const QByteArray& line : r.out.split('\n')) {
                     if (line.startsWith("# branch.oid ")) {
@@ -1783,45 +1934,21 @@ void MainWindow::loadStatus(bool fromCheck)
                         staged = unstaged = true;
                     }
                 }
+                applyStatus(oid, head, staged, unstaged);
             } else {
-                // bare repository or other failure: at least resolve HEAD
-                const Git::Result h = Git::run({QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"), QStringLiteral("HEAD")}, m_dir, 3000);
-                if (h.ok())
-                    oid = h.out.trimmed();
-                const Git::Result s = Git::run({QStringLiteral("symbolic-ref"), QStringLiteral("-q"), QStringLiteral("--short"), QStringLiteral("HEAD")}, m_dir, 3000);
-                head = s.ok() ? QString::fromUtf8(s.out.trimmed()) : QStringLiteral("(detached)");
-            }
-            const bool wasReady = m_statusReady;
-            const bool headMoved = wasReady && oid != m_headHash;
-            const bool detached = head == QLatin1String("(detached)");
-            const bool detachChanged = detached != m_detached || headMoved;
-            m_headHash = oid;
-            m_headName = head;
-            m_detached = detached;
-            m_hasStaged = staged;
-            m_hasUnstaged = unstaged;
-            m_statusReady = true;
-            m_list->setHeadHash(oid);
-            if (!m_clearOnFirstBatch) {
-                m_model->setLocalChanges(previewing() ? QByteArray() : oid, staged, unstaged);
-                if (m_refsReady && detachChanged)
-                    applyRefs();
-            }
-            m_list->viewport()->update();
-            updateWindowTitle();
-            if (previewing()) // names the branch the work tree is on
-                updatePreviewBar();
-            if (headMoved && m_logDone && !oid.isEmpty() && m_model->rowOf(oid) < 0) {
-                reload(true);
-                return;
-            }
-            trySelectPending();
-            if (m_logDone)
-                fallbackSelect();
-            const int row = currentRow();
-            if (fromCheck && row >= 0 && m_model->at(row).isPseudo()) {
-                m_shownKey.clear();
-                requestDiffForCurrent();
+                // bare repository or other failure: resolve HEAD asynchronously without blocking UI
+                m_statusProc = Git::runAsync({QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"), QStringLiteral("HEAD")},
+                                             m_dir, this, [this, gen, applyStatus](const Git::Result& h) {
+                                                 if (gen != m_loadGen)
+                                                     return;
+                                                 const QByteArray headOid = h.ok() ? h.out.trimmed() : QByteArray();
+                                                 m_statusProc = Git::runAsync(
+                                                     {QStringLiteral("symbolic-ref"), QStringLiteral("-q"), QStringLiteral("--short"), QStringLiteral("HEAD")},
+                                                     m_dir, this, [gen, headOid, applyStatus](const Git::Result& s) {
+                                                         const QString headName = s.ok() ? QString::fromUtf8(s.out.trimmed()) : QStringLiteral("(detached)");
+                                                         applyStatus(headOid, headName, false, false);
+                                                     });
+                                             });
             }
         });
 }
@@ -1884,14 +2011,15 @@ void MainWindow::scheduleCheck(int delayMs)
 
 void MainWindow::checkForChanges()
 {
-    if (m_loading) {
+    if (m_loading || writeBusy()) {
         m_checkTimer.start(400);
         return;
     }
+    const int gen = m_loadGen;
     Git::cancel(m_checkProc);
     m_checkProc = Git::runAsync({QStringLiteral("for-each-ref"), QString::fromLatin1(kRefFormat)}, m_dir, this,
-                                [this](const Git::Result& r) {
-                                    if (!r.ok())
+                                [this, gen](const Git::Result& r) {
+                                    if (!r.ok() || gen != m_loadGen || m_loading || writeBusy())
                                         return;
                                     if (r.out != m_refsRaw)
                                         reload(true);
@@ -1904,6 +2032,12 @@ void MainWindow::setupWatcher()
 {
     if (!m_opts.repo.valid())
         return;
+#ifdef Q_OS_WIN
+    delete m_winWatcher;
+    m_winWatcher = new WinDirWatcher(m_opts.repo.gitDir, m_opts.repo.commonDir, [this] {
+        QMetaObject::invokeMethod(this, [this] { scheduleCheck(); }, Qt::QueuedConnection);
+    });
+#else
     if (!m_watcher) {
         m_watcher = new QFileSystemWatcher(this);
         connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { scheduleCheck(); });
@@ -1928,17 +2062,29 @@ void MainWindow::setupWatcher()
             dirs << it.next();
     }
     m_watcher->addPaths(dirs);
+#endif
 }
 
 // ---------------------------------------------------------------- events
 
 void MainWindow::closeEvent(QCloseEvent* e)
 {
+    if (!m_opts.quitAfterLoad && (pullIntegrating() || m_writeOps > 0)) {
+        if (!confirm(QStringLiteral("Git 操作正在进行"),
+                     QStringLiteral("当前有 Git 写操作或变基正在执行，强行关闭窗口可能会让仓库停在半途状态。\n\n确定仍要关闭窗口？"),
+                     true)) {
+            e->ignore();
+            return;
+        }
+    }
     if (!m_opts.quitAfterLoad)
         saveSettings();
     if (m_logLoader)
         m_logLoader->cancel();
-    m_loader->cancel();
+    if (m_loader)
+        m_loader->cancel();
+    if (m_blobs)
+        m_blobs->cancel();
     QMainWindow::closeEvent(e);
 }
 
@@ -2098,19 +2244,30 @@ bool MainWindow::selectHash(const QByteArray& hash)
 
 void MainWindow::navigateHistory(int delta)
 {
-    const int pos = m_histPos + delta;
-    if (pos < 0 || pos >= m_history.size())
+    if (delta == 0)
         return;
-    const QByteArray h = m_history[pos];
-    if (m_model->rowOf(h) < 0) {
-        flashStatus(QStringLiteral("提交 %1 不在当前视图中").arg(shortHash(h)));
-        return;
+    const int step = delta > 0 ? 1 : -1;
+    int pos = m_histPos + step;
+    while (pos >= 0 && pos < m_history.size()) {
+        const QByteArray h = m_history[pos];
+        if (m_model->rowOf(h) >= 0) {
+            m_histPos = pos;
+            m_navigating = true;
+            selectHash(h);
+            m_navigating = false;
+            updateNavButtons();
+            return;
+        }
+        pos += step;
     }
-    m_histPos = pos;
-    m_navigating = true;
-    selectHash(h);
-    m_navigating = false;
-    updateNavButtons();
+    const int next = m_histPos + step;
+    if (next >= 0 && next < m_history.size()) {
+        const QByteArray h = m_history[next];
+        const QString name = h == "::unstaged" ? QStringLiteral("未暂存修改")
+                           : h == "::staged"   ? QStringLiteral("已暂存修改")
+                                               : QStringLiteral("提交 ") + shortHash(h);
+        flashStatus(QStringLiteral("%1 不在当前视图中").arg(name));
+    }
 }
 
 void MainWindow::onCurrentRowChanged()
@@ -2123,8 +2280,9 @@ void MainWindow::onCurrentRowChanged()
     m_fileOnly.clear();
     m_keepFileList = false;
     m_pendingScrollFile = -1;
-    const QByteArray h = m_model->at(row).hash;
-    if (!m_navigating && (m_histPos < 0 || m_history.value(m_histPos) != h)) {
+    const CommitInfo& ci = m_model->at(row);
+    const QByteArray h = ci.hash;
+    if (!m_navigating && !m_programmatic && !ci.isPseudo() && (m_histPos < 0 || m_history.value(m_histPos) != h)) {
         m_history.resize(m_histPos + 1);
         m_history.push_back(h);
         if (m_history.size() > 300)
@@ -2161,6 +2319,19 @@ static QString blobContext(const DiffRequest& r)
     return QStringLiteral("%1 %2 %3").arg(int(r.kind)).arg(QString::fromLatin1(r.hash), QString::fromLatin1(r.base));
 }
 
+void MainWindow::scheduleDiffLoadingPlaceholder(const QString& key)
+{
+    if (m_shownKey == key)
+        return;
+    QTimer::singleShot(220, this, [this, key] {
+        if (m_curKey == key && m_shownKey != key) {
+            m_diff->setMessage(QStringLiteral("正在加载差异…"));
+            if (!m_keepFileList)
+                m_files->setFiles({});
+        }
+    });
+}
+
 void MainWindow::requestDiffForCurrent()
 {
     const int row = currentRow();
@@ -2177,19 +2348,35 @@ void MainWindow::requestDiffForCurrent()
         return;
     }
     m_loader->request(r);
-    if (m_shownKey != key) {
-        QTimer::singleShot(220, this, [this, key] {
-            if (m_curKey == key && m_shownKey != key) {
-                m_diff->setMessage(QStringLiteral("正在加载差异…"));
-                if (!m_keepFileList)
-                    m_files->setFiles({});
-            }
-        });
+    scheduleDiffLoadingPlaceholder(key);
+}
+
+void MainWindow::refreshActiveDiff()
+{
+    if (m_curReq.kind == DiffRequest::Range) {
+        m_diffTimer.stop();
+        DiffRequest r = m_curReq;
+        r.context = m_context;
+        r.ignoreWs = m_ignoreWs;
+        r.path = m_fileOnly;
+        const QString key = r.key();
+        m_curReq = r;
+        m_curKey = key;
+        if (key == m_shownKey) {
+            m_hitFromEnd = false;
+            return;
+        }
+        m_loader->request(r);
+        scheduleDiffLoadingPlaceholder(key);
+        return;
     }
+    requestDiffForCurrent();
 }
 
 void MainWindow::showRangeDiff(const QByteArray& base, const QByteArray& hash, const RangeNames& names)
 {
+    m_diffTimer.stop();
+    m_pendingScrollFile = -1;
     DiffRequest r;
     r.kind = DiffRequest::Range;
     r.base = base;
@@ -2201,8 +2388,10 @@ void MainWindow::showRangeDiff(const QByteArray& base, const QByteArray& hash, c
     m_keepFileList = false;
     showTextDiff();
     m_curReq = r;
-    m_curKey = r.key();
+    const QString key = r.key();
+    m_curKey = key;
     m_loader->request(r);
+    scheduleDiffLoadingPlaceholder(key);
 }
 
 bool MainWindow::rangeNamed(const DiffRequest& r) const
@@ -2636,7 +2825,7 @@ void MainWindow::onLinkActivated(const QString& link)
     } else if (link == QLatin1String("showall:")) {
         m_fileOnly.clear();
         m_keepFileList = false;
-        requestDiffForCurrent();
+        refreshActiveDiff();
     } else if (link.startsWith(QLatin1String("fp:"))) {
         m_mergeBtn->setChecked(link.endsWith(QLatin1Char('1')));
     } else if (link == QLatin1String("back:")) {
@@ -2717,7 +2906,7 @@ void MainWindow::showFileText(int row)
         } else {
             m_fileOnly = f.path;
             m_keepFileList = true;
-            requestDiffForCurrent();
+            refreshActiveDiff();
         }
         return;
     }
@@ -2733,7 +2922,7 @@ void MainWindow::showFileText(int row)
         m_fileOnly = f.path;
         m_keepFileList = true;
     }
-    requestDiffForCurrent();
+    refreshActiveDiff();
 }
 
 // ---------------------------------------------------------------- pictures / hex dump
@@ -2816,7 +3005,7 @@ void MainWindow::showBlobDiff(const FileEntry& f, bool force)
     }
     case DiffRequest::Unstaged:
         if (!added)
-            a = BlobSource::git(QLatin1Char(':') + oldPath, QStringLiteral("索引") + renamed);
+            a = BlobSource::git(QStringLiteral(":0:") + oldPath, QStringLiteral("索引") + renamed);
         if (!deleted)
             b = BlobSource::file(workFile, QStringLiteral("工作区"));
         break;
@@ -2824,7 +3013,7 @@ void MainWindow::showBlobDiff(const FileEntry& f, bool force)
         if (!added)
             a = BlobSource::git(QStringLiteral("HEAD:") + oldPath, QStringLiteral("HEAD") + renamed);
         if (!deleted)
-            b = BlobSource::git(QLatin1Char(':') + f.path, QStringLiteral("索引"));
+            b = BlobSource::git(QStringLiteral(":0:") + f.path, QStringLiteral("索引"));
         break;
     case DiffRequest::Range: {
         const bool branches = rangeNamed(q); // the picture is captioned with the branch
@@ -2878,7 +3067,7 @@ void MainWindow::setSearchMode(SearchMode m)
         runSearch();
 }
 
-void MainWindow::runSearch()
+void MainWindow::runSearch(bool jump)
 {
     Git::cancel(m_searchProc);
     m_searchBusy = false;
@@ -2902,7 +3091,8 @@ void MainWindow::runSearch()
         s.tokens = t.split(QLatin1Char(' '), Qt::SkipEmptyParts);
         m_resultMode = SearchMode::Text;
         m_model->setSearch(s);
-        jumpToFirstMatch();
+        if (jump)
+            jumpToFirstMatch();
         searchToDetail();
         // then the message bodies, which the log does not load: git greps them in the background
         a << QStringLiteral("-i") << QStringLiteral("--fixed-strings") << QStringLiteral("--all-match");
@@ -2911,7 +3101,7 @@ void MainWindow::runSearch()
         a << scopeRevs() << QStringLiteral("--") << logPaths();
         m_bodySearchBusy = true;
         updateMatchLabel();
-        m_searchProc = Git::runAsync(a, m_dir, this, [this, s](const Git::Result& r) mutable {
+        m_searchProc = Git::runAsync(a, m_dir, this, [this, s, jump](const Git::Result& r) mutable {
             m_bodySearchBusy = false;
             if (r.ok()) {
                 for (const QByteArray& line : r.out.split('\n')) {
@@ -2921,7 +3111,8 @@ void MainWindow::runSearch()
                 }
                 if (!s.hashes.isEmpty()) {
                     m_model->setSearch(std::move(s));
-                    jumpToFirstMatch();
+                    if (jump)
+                        jumpToFirstMatch();
                     searchToDetail();
                 }
             }
@@ -2943,7 +3134,7 @@ void MainWindow::runSearch()
     }
     m_searchBusy = true;
     updateMatchLabel();
-    m_searchProc = Git::runAsync(a, m_dir, this, [this, t, mode = m_searchMode](const Git::Result& r) {
+    m_searchProc = Git::runAsync(a, m_dir, this, [this, t, mode = m_searchMode, jump](const Git::Result& r) {
         m_searchBusy = false;
         if (!r.ok()) {
             m_searchError = r.errorText();
@@ -2960,7 +3151,8 @@ void MainWindow::runSearch()
         }
         m_resultMode = mode;
         m_model->setSearch(std::move(s));
-        jumpToFirstMatch();
+        if (jump)
+            jumpToFirstMatch();
         searchToDetail();
     });
 }
@@ -3146,68 +3338,119 @@ void MainWindow::setOutputText(QMessageBox* box, const QString& text, bool infor
         box->setDetailedText(all); // scrolls
 }
 
+static bool isSafeRefName(const QString& name)
+{
+    if (name.isEmpty() || name.startsWith(QLatin1Char('-')) || name.startsWith(QLatin1Char('/')) ||
+        name.endsWith(QLatin1Char('/')) || name.startsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char('.')) ||
+        name.endsWith(QLatin1String(".lock")) || name.contains(QLatin1String("..")) || name.contains(QLatin1String("@{")) ||
+        name.contains(QLatin1String("//")) || name == QLatin1String("@"))
+        return false;
+    for (QChar ch : name) {
+        const char16_t u = ch.unicode();
+        if (u < 0x20 || u == 0x7f || ch.isSpace() || u == '~' || u == '^' || u == ':' || u == '?' || u == '*' || u == '[' || u == '\\')
+            return false;
+    }
+    return true;
+}
+
+void MainWindow::pushBusyCursor()
+{
+    ++m_busyCursors;
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+}
+
+void MainWindow::popBusyCursor()
+{
+    if (m_busyCursors > 0) {
+        --m_busyCursors;
+        QApplication::restoreOverrideCursor();
+    }
+}
+
 void MainWindow::warn(const QString& title, const QString& text, const QString& output)
 {
-    QMessageBox box(QMessageBox::Warning, title, QString(), QMessageBox::Ok, this);
-    setOutputText(&box, text, false);
+    QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Warning, title, QString(), QMessageBox::Ok, this);
+    setOutputText(box, text, false);
     if (!output.isEmpty())
-        setOutputText(&box, output, true);
-    prepareDialog(&box);
-    box.exec();
+        setOutputText(box, output, true);
+    prepareDialog(box);
+    box->exec();
+    delete box;
 }
 
 bool MainWindow::confirm(const QString& title, const QString& text, bool danger)
 {
-    QMessageBox box(danger ? QMessageBox::Warning : QMessageBox::Question, title, text, QMessageBox::Yes | QMessageBox::Cancel, this);
-    box.setDefaultButton(danger ? QMessageBox::Cancel : QMessageBox::Yes);
-    box.button(QMessageBox::Yes)->setText(QStringLiteral("确定"));
-    box.button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
-    prepareDialog(&box);
-    return box.exec() == QMessageBox::Yes;
+    QPointer<QMessageBox> box =
+        new QMessageBox(danger ? QMessageBox::Warning : QMessageBox::Question, title, text, QMessageBox::Yes | QMessageBox::Cancel, this);
+    box->setDefaultButton(danger ? QMessageBox::Cancel : QMessageBox::Yes);
+    box->button(QMessageBox::Yes)->setText(QStringLiteral("确定"));
+    box->button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
+    prepareDialog(box);
+    const int res = box->exec();
+    const bool accepted = box && res == QMessageBox::Yes;
+    delete box;
+    return accepted;
 }
 
 void MainWindow::runGitOp(const QStringList& args, const QString& what)
 {
+    if (writeBusy()) {
+        flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+        return;
+    }
+    ++m_writeOps;
     flashStatus(what + QStringLiteral("…"));
-    QApplication::setOverrideCursor(Qt::BusyCursor);
+    pushBusyCursor();
     Git::runAsync(args, m_dir, this, [this, what](const Git::Result& r) {
-        QApplication::restoreOverrideCursor();
+        QPointer<MainWindow> self(this);
+        --m_writeOps;
+        popBusyCursor();
         if (!r.ok()) {
             warn(QStringLiteral("操作失败"), what + QStringLiteral(" 失败"), r.errorText());
         } else {
             flashStatus(what + QStringLiteral(" — 完成"));
         }
-        scheduleCheck(0);
+        if (self)
+            scheduleCheck(0);
     });
 }
 
 void MainWindow::createBranch(const QByteArray& hash, bool checkoutByDefault)
 {
-    QDialog dlg(this);
-    dlg.setWindowTitle(QStringLiteral("新建分支"));
-    auto* form = new QFormLayout(&dlg);
-    auto* name = new QLineEdit(&dlg);
-    auto* checkout = new QCheckBox(QStringLiteral("创建后立即检出"), &dlg);
+    QPointer<MainWindow> self(this);
+    QPointer<QDialog> dlg = new QDialog(this);
+    dlg->setWindowTitle(QStringLiteral("新建分支"));
+    auto* form = new QFormLayout(dlg);
+    auto* name = new QLineEdit(dlg);
+    auto* checkout = new QCheckBox(QStringLiteral("创建后立即检出"), dlg);
     checkout->setChecked(checkoutByDefault);
-    form->addRow(QStringLiteral("起点："), new QLabel(shortHash(hash), &dlg));
+    form->addRow(QStringLiteral("起点："), new QLabel(shortHash(hash), dlg));
     form->addRow(QStringLiteral("分支名称："), name);
     form->addRow(QString(), checkout);
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
     bb->button(QDialogButtonBox::Ok)->setText(QStringLiteral("创建"));
     bb->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
     form->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    dlg.resize(420, dlg.sizeHint().height());
-    prepareDialog(&dlg);
-    if (dlg.exec() != QDialog::Accepted || name->text().trimmed().isEmpty())
+    connect(bb, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+    dlg->resize(420, dlg->sizeHint().height());
+    prepareDialog(dlg);
+    const int res = dlg->exec();
+    const bool ok = self && dlg && res == QDialog::Accepted;
+    const QString n = ok ? name->text().trimmed() : QString();
+    const bool doCheckout = ok && checkout->isChecked();
+    delete dlg;
+    if (!self || !ok || n.isEmpty())
         return;
-    const QString n = name->text().trimmed();
+    if (!isSafeRefName(n)) {
+        warn(QStringLiteral("无效的分支名"), QStringLiteral("分支名 “%1” 包含不允许的字符或以 “-” 开头。").arg(n));
+        return;
+    }
     const QString h = QString::fromLatin1(hash);
-    if (checkout->isChecked())
-        runGitOp({QStringLiteral("checkout"), QStringLiteral("-b"), n, h}, QStringLiteral("新建并检出分支 ") + n);
+    if (doCheckout)
+        runGitOp({QStringLiteral("switch"), QStringLiteral("-c"), n, h}, QStringLiteral("新建并检出分支 ") + n);
     else
-        runGitOp({QStringLiteral("branch"), n, h}, QStringLiteral("新建分支 ") + n);
+        runGitOp({QStringLiteral("branch"), QStringLiteral("--"), n, h}, QStringLiteral("新建分支 ") + n);
 }
 
 // ---------------------------------------------------------------- branch switcher
@@ -3288,27 +3531,35 @@ struct BranchQuery {
 
 void MainWindow::queryBranches(bool open)
 {
+    if (!open && !m_branchPopup && !m_branchQueryOpen)
+        return; // background refresh with no open popup and no pending open request
+    const bool wantOpen = open || m_branchQueryOpen;
+    m_branchQueryOpen = wantOpen;
     Git::cancel(m_branchProc);
     Git::cancel(m_worktreeProc);
     auto q = std::make_shared<BranchQuery>();
     m_worktreeProc = Git::runAsync({QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--porcelain"), QStringLiteral("-z")},
-                                   m_dir, this, [this, open, q](const Git::Result& r) {
+                                   m_dir, this, [this, wantOpen, q](const Git::Result& r) {
                                        if (r.ok()) // older git without -z: no work tree list, the rest works
                                            q->worktrees = parseWorktrees(r.out, m_opts.repo.root);
                                        q->worktreesDone = true;
-                                       if (q->refsDone)
-                                           fillBranchPopup(open, q->refs, q->worktrees);
+                                       if (q->refsDone) {
+                                           m_branchQueryOpen = false;
+                                           fillBranchPopup(wantOpen, q->refs, q->worktrees);
+                                       }
                                    });
     m_branchProc = Git::runAsync(
         {QStringLiteral("for-each-ref"), QStringLiteral("--sort=-committerdate"),
          QStringLiteral("--format=%(HEAD)%09%(refname)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(committerdate:unix)"
                         "%09%(objectname)%09%(worktreepath)"),
          QStringLiteral("refs/heads"), QStringLiteral("refs/remotes")},
-        m_dir, this, [this, open, q](const Git::Result& r) {
+        m_dir, this, [this, wantOpen, q](const Git::Result& r) {
             q->refs = r;
             q->refsDone = true;
-            if (q->worktreesDone)
-                fillBranchPopup(open, q->refs, q->worktrees);
+            if (q->worktreesDone) {
+                m_branchQueryOpen = false;
+                fillBranchPopup(wantOpen, q->refs, q->worktrees);
+            }
         });
 }
 
@@ -3499,38 +3750,46 @@ void MainWindow::confirmBranchDelete(const BranchEntry& b)
 {
     if (!m_branchPopup || !BranchPopup::deleteBlocker(b).isEmpty())
         return;
+    Git::cancel(m_delCheckProc);
     // what would be lost: the commits of the branch that HEAD does not have
     const QString tip = b.hash.isEmpty() ? QStringLiteral("refs/heads/") + b.name : b.hash;
-    Git::runAsync({QStringLiteral("rev-list"), QStringLiteral("--count"), QStringLiteral("HEAD..") + tip}, m_dir, this,
-                  [this, b](const Git::Result& r) {
-                      if (!m_branchPopup)
-                          return;
-                      const QString here = m_detached ? QStringLiteral("当前 HEAD") : QStringLiteral("当前分支");
-                      const int unmerged = r.ok() ? r.out.trimmed().toInt() : -1;
-                      QString text;
-                      if (unmerged > 0) {
-                          const bool pushed = !b.upstream.isEmpty() && !b.gone && b.ahead == 0;
-                          text = QStringLiteral("分支 %1 有 %2 个提交不在%3中").arg(boldName(b.name)).arg(unmerged).arg(here) +
-                                 (pushed ? QStringLiteral("，但都已在 %1 上。").arg(b.upstream.toHtmlEscaped())
-                                         : QStringLiteral("，删除后只能通过 reflog 找回。")) +
-                                 QStringLiteral("仍要删除？");
-                      } else {
-                          text = QStringLiteral("删除本地分支 %1？").arg(boldName(b.name));
-                          if (unmerged == 0)
-                              text += QStringLiteral("它的提交都已在%1中。").arg(here);
-                      }
-                      m_branchPopup->showPrompt(text, unmerged > 0 ? QStringLiteral("仍然删除") : QStringLiteral("删除"),
-                                                [this, b] { deleteBranch(b); }, true);
-                  });
+    m_delCheckProc = Git::runAsync({QStringLiteral("rev-list"), QStringLiteral("--count"), QStringLiteral("--end-of-options"),
+                                    QStringLiteral("HEAD..") + tip},
+                                   m_dir, this, [this, b](const Git::Result& r) {
+                                       if (!m_branchPopup)
+                                           return;
+                                       const QString here = m_detached ? QStringLiteral("当前 HEAD") : QStringLiteral("当前分支");
+                                       const int unmerged = r.ok() ? r.out.trimmed().toInt() : -1;
+                                       QString text;
+                                       if (unmerged > 0) {
+                                           const bool pushed = !b.upstream.isEmpty() && !b.gone && b.ahead == 0;
+                                           text = QStringLiteral("分支 %1 有 %2 个提交不在%3中").arg(boldName(b.name)).arg(unmerged).arg(here) +
+                                                  (pushed ? QStringLiteral("，但都已在 %1 上。").arg(b.upstream.toHtmlEscaped())
+                                                          : QStringLiteral("，删除后只能通过 reflog 找回。")) +
+                                                  QStringLiteral("仍要删除？");
+                                       } else {
+                                           text = QStringLiteral("删除本地分支 %1？").arg(boldName(b.name));
+                                           if (unmerged == 0)
+                                               text += QStringLiteral("它的提交都已在%1中。").arg(here);
+                                       }
+                                       m_branchPopup->showPrompt(text, unmerged > 0 ? QStringLiteral("仍然删除") : QStringLiteral("删除"),
+                                                                 [this, b] { deleteBranch(b); }, true);
+                                   });
 }
 
 void MainWindow::deleteBranch(const BranchEntry& b)
 {
+    if (writeBusy()) {
+        flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+        return;
+    }
+    ++m_writeOps;
     if (m_branchPopup)
         m_branchPopup->showPrompt(QStringLiteral("正在删除分支 %1…").arg(boldName(b.name)));
     // -D: the user confirmed after seeing what is not merged (-d would also refuse a branch that
     // HEAD contains but its upstream does not)
-    Git::runAsync({QStringLiteral("branch"), QStringLiteral("-D"), b.name}, m_dir, this, [this, b](const Git::Result& r) {
+    Git::runAsync({QStringLiteral("branch"), QStringLiteral("-D"), QStringLiteral("--"), b.name}, m_dir, this, [this, b](const Git::Result& r) {
+        --m_writeOps;
         scheduleCheck(0);
         if (!r.ok()) {
             if (m_branchPopup)
@@ -3555,8 +3814,14 @@ void MainWindow::deleteBranch(const BranchEntry& b)
 
 void MainWindow::restoreBranch(const BranchEntry& b)
 {
-    Git::runAsync({QStringLiteral("branch"), b.name, b.hash}, m_dir, this, [this, b](const Git::Result& r) {
+    if (writeBusy()) {
+        flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+        return;
+    }
+    ++m_writeOps;
+    Git::runAsync({QStringLiteral("branch"), QStringLiteral("--"), b.name, b.hash}, m_dir, this, [this, b](const Git::Result& r) {
         if (!r.ok()) {
+            --m_writeOps;
             if (m_branchPopup)
                 m_branchPopup->showPrompt(QStringLiteral("恢复分支 %1 失败：%2").arg(boldName(b.name), htmlLines(r.errorText())), {}, {}, true);
             else
@@ -3564,6 +3829,7 @@ void MainWindow::restoreBranch(const BranchEntry& b)
             return;
         }
         auto done = [this, b](const QString& extra) {
+            --m_writeOps;
             scheduleCheck(0);
             flashStatus(QStringLiteral("已恢复分支 ") + b.name);
             if (m_branchPopup) {
@@ -3576,7 +3842,7 @@ void MainWindow::restoreBranch(const BranchEntry& b)
             return;
         }
         // deleting the branch dropped its config: track the upstream again
-        Git::runAsync({QStringLiteral("branch"), QStringLiteral("--set-upstream-to=") + b.upstream, b.name}, m_dir, this,
+        Git::runAsync({QStringLiteral("branch"), QStringLiteral("--set-upstream-to=") + b.upstream, QStringLiteral("--"), b.name}, m_dir, this,
                       [done, b](const Git::Result& u) {
                           done(u.ok() ? QStringLiteral("继续跟踪 %1。").arg(b.upstream.toHtmlEscaped())
                                       : QStringLiteral("但没能恢复对 %1 的跟踪。").arg(b.upstream.toHtmlEscaped()));
@@ -3587,17 +3853,20 @@ void MainWindow::restoreBranch(const BranchEntry& b)
 // git refuses to check out a branch that another work tree has checked out; offer that one.
 void MainWindow::explainWorktreeBusy(const QString& branch, const QString& path)
 {
-    QMessageBox box(QMessageBox::Information, QStringLiteral("切换分支"),
-                    QStringLiteral("分支 “%1” 已在另一个工作树中检出：\n%2").arg(branch, QDir::toNativeSeparators(path)),
-                    QMessageBox::NoButton, this);
-    box.setInformativeText(QStringLiteral("同一个分支不能同时在两个工作树里检出。可以打开那个工作树查看和操作它，"
-                                          "或者在分支列表里按 Ctrl+Enter 只预览它的提交历史。"));
-    QPushButton* open = box.addButton(QStringLiteral("打开该工作树"), QMessageBox::AcceptRole);
-    box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-    box.setDefaultButton(open);
-    prepareDialog(&box);
-    box.exec();
-    if (box.clickedButton() == open)
+    QPointer<MainWindow> self(this);
+    QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Information, QStringLiteral("切换分支"),
+                                                QStringLiteral("分支 “%1” 已在另一个工作树中检出：\n%2").arg(branch, QDir::toNativeSeparators(path)),
+                                                QMessageBox::NoButton, this);
+    box->setInformativeText(QStringLiteral("同一个分支不能同时在两个工作树里检出。可以打开那个工作树查看和操作它，"
+                                           "或者在分支列表里按 Ctrl+Enter 只预览它的提交历史。"));
+    QPushButton* open = box->addButton(QStringLiteral("打开该工作树"), QMessageBox::AcceptRole);
+    box->addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+    box->setDefaultButton(open);
+    prepareDialog(box);
+    box->exec();
+    const bool doOpen = self && box && box->clickedButton() == open;
+    delete box;
+    if (doOpen)
         openWorktreeWindow(path);
 }
 
@@ -3624,18 +3893,25 @@ void MainWindow::onBranchChosen(const BranchEntry& b)
     }
     if (b.localUpstream == remoteName) {
         if (b.localBehind > 0 && b.localAhead == 0) {
-            QMessageBox box(QMessageBox::Question, QStringLiteral("切换分支"),
-                            QStringLiteral("本地分支 “%1” 跟踪 %2，落后 %3 个提交。").arg(branch, remoteName).arg(b.localBehind),
-                            QMessageBox::NoButton, this);
-            QPushButton* ff = box.addButton(b.localCurrent ? QStringLiteral("快进到最新") : QStringLiteral("切换并快进到最新"), QMessageBox::AcceptRole);
-            QPushButton* sw = b.localCurrent ? nullptr : box.addButton(QStringLiteral("仅切换"), QMessageBox::ActionRole);
-            box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-            box.setDefaultButton(ff);
-            prepareDialog(&box);
-            box.exec();
-            if (box.clickedButton() == ff)
+            QPointer<MainWindow> self(this);
+            QPointer<QMessageBox> box = new QMessageBox(
+                QMessageBox::Question, QStringLiteral("切换分支"),
+                QStringLiteral("本地分支 “%1” 跟踪 %2，落后 %3 个提交。").arg(branch, remoteName).arg(b.localBehind),
+                QMessageBox::NoButton, this);
+            QPushButton* ff = box->addButton(b.localCurrent ? QStringLiteral("快进到最新") : QStringLiteral("切换并快进到最新"), QMessageBox::AcceptRole);
+            QPushButton* sw = b.localCurrent ? nullptr : box->addButton(QStringLiteral("仅切换"), QMessageBox::ActionRole);
+            box->addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+            box->setDefaultButton(ff);
+            prepareDialog(box);
+            box->exec();
+            const bool doFf = self && box && box->clickedButton() == ff;
+            const bool doSw = self && box && sw && box->clickedButton() == sw;
+            delete box;
+            if (!self)
+                return;
+            if (doFf)
                 switchBranch(branch, QString(), remoteName);
-            else if (sw && box.clickedButton() == sw)
+            else if (doSw)
                 switchBranch(branch, QString(), QString());
             return;
         }
@@ -3655,16 +3931,34 @@ void MainWindow::onBranchChosen(const BranchEntry& b)
         switchBranch(branch, QString(), QString());
 }
 
-void MainWindow::fillRepoMenu(QMenu* menu)
+void MainWindow::openRepoMenu()
+{
+    Git::cancel(m_repoMenuProc);
+    m_repoMenuProc = Git::runAsync({QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--porcelain"), QStringLiteral("-z")},
+                                   m_dir, this, [this](const Git::Result& r) {
+                                       const QVector<WorktreeEntry> trees = r.ok() ? parseWorktrees(r.out, m_opts.repo.root) : QVector<WorktreeEntry>();
+                                       auto* menu = new QMenu(this);
+                                       menu->setAttribute(Qt::WA_DeleteOnClose);
+                                       fillRepoMenu(menu, &trees);
+                                       menu->popup(m_repoLabel->mapToGlobal(QPoint(0, m_repoLabel->height() + 2)));
+                                   });
+}
+
+void MainWindow::fillRepoMenu(QMenu* menu, const QVector<WorktreeEntry>* prefetched)
 {
     const QString native = QDir::toNativeSeparators(m_opts.repo.root);
     menu->addAction(QStringLiteral("复制路径"), this, [this, native] { copyText(native, QStringLiteral("路径")); });
     menu->addAction(QStringLiteral("在资源管理器中打开"), this, [this] {
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_opts.repo.root));
     });
-    // the work trees of this repository (a quick local command: the menu is built on click)
-    const Git::Result r = Git::run({QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--porcelain"), QStringLiteral("-z")}, m_dir, 3000);
-    const QVector<WorktreeEntry> trees = r.ok() ? parseWorktrees(r.out, m_opts.repo.root) : QVector<WorktreeEntry>();
+    QVector<WorktreeEntry> trees;
+    if (prefetched) {
+        trees = *prefetched;
+    } else {
+        const Git::Result r = Git::run({QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--porcelain"), QStringLiteral("-z")}, m_dir, 3000);
+        if (r.ok())
+            trees = parseWorktrees(r.out, m_opts.repo.root);
+    }
     if (trees.size() > 1) {
         // a picker rather than a submenu: it filters, and many work trees scroll instead of
         // filling the screen
@@ -4088,8 +4382,8 @@ QString MainWindow::lastFetchText() const
 
 void MainWindow::startFetch()
 {
-    if (m_fetchProc) {
-        if (m_remoteOp == RemoteOp::Pull)
+    if (m_fetchProc || m_pullStarting) {
+        if (m_remoteOp == RemoteOp::Pull || m_pullStarting)
             flashStatus(QStringLiteral("正在更新当前分支，完成后再获取远程更新"));
         return;
     }
@@ -4103,11 +4397,18 @@ void MainWindow::startPull()
             flashStatus(QStringLiteral("正在获取远程更新，完成后再更新当前分支"));
         return;
     }
+    if (writeBusy()) {
+        flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+        return;
+    }
     if (rebaseInProgress()) {
         offerRebaseAbort(QStringLiteral("仓库正停在一次变基的中途，先继续完成或中止它，才能更新分支。"), QString());
         return;
     }
+    m_pullStarting = true;
+    ++m_pullGen;
     queryHeadBranch(m_dir, this, [this](const HeadBranch& h) {
+        m_pullStarting = false;
         if (m_fetchProc)
             return; // started meanwhile (a double click)
         if (!h.error.isEmpty()) {
@@ -4144,6 +4445,8 @@ void MainWindow::startRemoteProc(RemoteOp op, const QStringList& args)
     p->setArguments(Git::baseArgs() + args);
     m_fetchProc = p;
     m_remoteOp = op;
+    m_pullIntegratingLatch = false;
+    m_remoteRefsDoneLatch = false;
     m_fetchOut.clear();
     m_fetchPhase = QStringLiteral("正在连接…");
     m_fetchClock.start();
@@ -4153,10 +4456,13 @@ void MainWindow::startRemoteProc(RemoteOp op, const QStringList& args)
     connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus st) {
         onRemoteFinished(p, st == QProcess::NormalExit && code == 0, QString());
     });
-    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart)
-            onRemoteFinished(p, false, QStringLiteral("无法启动 git：") + p->errorString());
-    });
+    connect(
+        p, &QProcess::errorOccurred, this,
+        [this, p](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart)
+                onRemoteFinished(p, false, QStringLiteral("无法启动 git：") + p->errorString());
+        },
+        Qt::QueuedConnection);
     p->start();
     updateRemoteStatus();
 }
@@ -4165,6 +4471,8 @@ bool MainWindow::pullIntegrating() const
 {
     if (m_remoteOp != RemoteOp::Pull || !m_fetchProc)
         return false;
+    if (m_pullIntegratingLatch)
+        return true;
     for (const char* s : {"Created autostash", "Rebasing (", "Successfully rebased", "Fast-forward", "CONFLICT ("})
         if (m_fetchOut.contains(s))
             return true;
@@ -4184,6 +4492,8 @@ void MainWindow::cancelRemoteOp()
     const RemoteOp op = m_remoteOp;
     m_fetchProc = nullptr;
     m_remoteOp = RemoteOp::None;
+    m_pullIntegratingLatch = false;
+    m_remoteRefsDoneLatch = false;
     p->disconnect();
     Git::killTree(p); // `git pull` alone: its `git fetch` would go on
     p->waitForFinished(2000); // else ~QProcess warns, and waits anyway
@@ -4201,6 +4511,8 @@ bool MainWindow::waitingOnRemote() const
     // `fetch --all` goes through the remotes in turn, "Fetching origin" first
     const qsizetype from = m_fetchOut.lastIndexOf("Fetching ");
     const QByteArray cur = from < 0 ? m_fetchOut : m_fetchOut.mid(from);
+    if (from < 0 && m_remoteRefsDoneLatch)
+        return false;
     // refs written ("abc..def  main -> origin/main", "* branch  main -> FETCH_HEAD"), the pull
     // with nothing to do, git's housekeeping afterwards (quiet, and it can take a while)
     for (const char* s : {" -> ", "Already up to date", "Auto packing"})
@@ -4241,8 +4553,23 @@ void MainWindow::onRemoteOutput()
         return;
     m_fetchHeard = m_fetchClock.elapsed();
     m_fetchOut += more;
-    if (m_fetchOut.size() > 256 * 1024)
+    if (m_fetchOut.size() > 256 * 1024) {
+        // Preserve phase milestones before discarding older output so pullIntegrating() and
+        // waitingOnRemote() never regress on very large fetches/rebases.
+        if (m_remoteOp == RemoteOp::Pull) {
+            for (const char* s : {"Created autostash", "Rebasing (", "Successfully rebased", "Fast-forward", "CONFLICT ("})
+                if (m_fetchOut.contains(s))
+                    m_pullIntegratingLatch = true;
+        }
+        const qsizetype from = m_fetchOut.lastIndexOf("Fetching ");
+        const QByteArray cur = from < 0 ? m_fetchOut : m_fetchOut.mid(from);
+        if (from >= 0)
+            m_remoteRefsDoneLatch = false;
+        for (const char* s : {" -> ", "Already up to date", "Auto packing"})
+            if (cur.contains(s))
+                m_remoteRefsDoneLatch = true;
         m_fetchOut = m_fetchOut.right(64 * 1024);
+    }
     // progress updates end with '\r', messages with '\n': show the latest complete one
     auto isEol = [](char c) { return c == '\r' || c == '\n'; };
     qsizetype e = std::max(m_fetchOut.lastIndexOf('\r'), m_fetchOut.lastIndexOf('\n'));
@@ -4268,6 +4595,8 @@ void MainWindow::onRemoteFinished(QProcess* p, bool ok, const QString& why)
     const RemoteOp op = m_remoteOp;
     m_fetchProc = nullptr;
     m_remoteOp = RemoteOp::None;
+    m_pullIntegratingLatch = false;
+    m_remoteRefsDoneLatch = false;
     p->deleteLater();
     m_fetchTick.stop();
     const double secs = m_fetchClock.elapsed() / 1000.0;
@@ -4318,15 +4647,18 @@ void MainWindow::finishFetch(bool ok, double secs, const QString& err)
         m_branchPopup->showPrompt(htmlLines(QStringLiteral("获取远程更新失败。")) + detailHtml(err, 4), {}, {}, true);
         return;
     }
-    QMessageBox box(QMessageBox::Warning, QStringLiteral("获取远程更新失败"), QStringLiteral("git fetch --all --prune 失败"), QMessageBox::Ok, this);
-    setOutputText(&box, err);
-    prepareDialog(&box);
-    box.exec();
+    QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Warning, QStringLiteral("获取远程更新失败"),
+                                                QStringLiteral("git fetch --all --prune 失败"), QMessageBox::Ok, this);
+    setOutputText(box, err);
+    prepareDialog(box);
+    box->exec();
+    delete box;
 }
 
 void MainWindow::finishPull(bool ok, double secs, const QString& err)
 {
     const QString branch = m_pullBranch;
+    const int pullGen = m_pullGen;
     if (!ok) {
         if (rebaseInProgress()) { // stopped on a conflict: name the files
             flashStatus(QStringLiteral("更新分支 %1 时变基遇到冲突").arg(branch));
@@ -4334,7 +4666,9 @@ void MainWindow::finishPull(bool ok, double secs, const QString& err)
             if (why.isEmpty())
                 why = err;
             Git::runAsync({QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("--diff-filter=U")}, m_dir, this,
-                          [this, branch, why](const Git::Result& r) {
+                          [this, pullGen, branch, why](const Git::Result& r) {
+                              if (pullGen != m_pullGen)
+                                  return;
                               const QStringList files = splitLines(r.out);
                               offerRebaseAbort(QStringLiteral("更新分支 “%1” 时，变基遇到冲突%2，仓库停在了变基的中途。")
                                                    .arg(branch, files.isEmpty() ? QString() : QStringLiteral("（%1）").arg(someFiles(files))),
@@ -4360,8 +4694,8 @@ void MainWindow::finishPull(bool ok, double secs, const QString& err)
         int pending = 4;
     };
     auto o = std::make_shared<Outcome>();
-    auto done = [this, o, branch, from = m_pullFrom, secs] {
-        if (--o->pending > 0)
+    auto done = [this, pullGen, o, branch, from = m_pullFrom, secs] {
+        if (--o->pending > 0 || pullGen != m_pullGen)
             return;
         const QString took = QStringLiteral("（用时 %1 秒）").arg(secs, 0, 'f', 1);
         QString text;
@@ -4439,24 +4773,33 @@ void MainWindow::offerRebaseAbort(const QString& text, const QString& details)
                                   QStringLiteral("中止变基"), [this] { abortRebase(); }, true);
         return;
     }
-    QMessageBox box(QMessageBox::Warning, QStringLiteral("更新当前分支"), text, QMessageBox::NoButton, this);
+    QPointer<MainWindow> self(this);
+    QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Warning, QStringLiteral("更新当前分支"), text, QMessageBox::NoButton, this);
     if (details.isEmpty())
-        box.setInformativeText(hint);
+        box->setInformativeText(hint);
     else
-        setOutputText(&box, details, true, hint);
-    QPushButton* abort = box.addButton(QStringLiteral("中止变基"), QMessageBox::AcceptRole);
-    box.addButton(QStringLiteral("稍后处理"), QMessageBox::RejectRole);
-    box.setDefaultButton(abort);
-    prepareDialog(&box);
-    box.exec();
-    if (box.clickedButton() == abort)
+        setOutputText(box, details, true, hint);
+    QPushButton* abort = box->addButton(QStringLiteral("中止变基"), QMessageBox::AcceptRole);
+    box->addButton(QStringLiteral("稍后处理"), QMessageBox::RejectRole);
+    box->setDefaultButton(abort);
+    prepareDialog(box);
+    box->exec();
+    const bool doAbort = self && box && box->clickedButton() == abort;
+    delete box;
+    if (doAbort)
         abortRebase();
 }
 
 void MainWindow::abortRebase()
 {
+    if (writeBusy()) {
+        flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+        return;
+    }
+    ++m_writeOps;
     flashStatus(QStringLiteral("正在中止变基…"));
     Git::runAsync({QStringLiteral("rebase"), QStringLiteral("--abort")}, m_dir, this, [this](const Git::Result& r) {
+        --m_writeOps;
         scheduleCheck(0);
         if (!r.ok()) {
             reportPull(QStringLiteral("中止变基失败。"), true, r.errorText());
@@ -4497,105 +4840,144 @@ void MainWindow::updateRemoteStatus()
                                       busy ? QStringLiteral("%1 · %2").arg(m_fetchPhase, secs) : lastFetchText(), tip, cancellable);
 }
 
-void MainWindow::switchBranch(const QString& branch, const QString& track, const QString& ffTo)
+void MainWindow::switchBranch(const QString& branch, const QString& track, const QString& ffTo, bool allowStash)
 {
+    if (writeBusy()) {
+        flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+        return;
+    }
     QStringList args{QStringLiteral("switch")};
     if (!track.isEmpty())
         args << QStringLiteral("-c") << branch << QStringLiteral("--track") << track;
     else
-        args << branch;
+        args << QStringLiteral("--") << branch;
     const QString what = track.isEmpty() ? QStringLiteral("切换到分支 ") + branch
                                          : QStringLiteral("新建本地分支 %1（跟踪 %2）").arg(branch, track);
+    ++m_writeOps;
     flashStatus(what + QStringLiteral("…"));
-    QApplication::setOverrideCursor(Qt::BusyCursor);
-    // dirty state as last seen by `git status`: decides whether stashing could help on failure
-    const bool dirty = m_hasStaged || m_hasUnstaged;
-    Git::runAsync(args, m_dir, this, [this, branch, track, ffTo, what, dirty](const Git::Result& r) {
-        QApplication::restoreOverrideCursor();
+    pushBusyCursor();
+    Git::runAsync(args, m_dir, this, [this, branch, track, ffTo, what, allowStash](const Git::Result& r) {
+        --m_writeOps;
+        popBusyCursor();
         if (r.ok()) {
             exitBranchPreview(); // switched for real: the scope applies again
             if (!ffTo.isEmpty())
-                runGitOp({QStringLiteral("merge"), QStringLiteral("--ff-only"), ffTo}, QStringLiteral("快进到 ") + ffTo);
+                runGitOp({QStringLiteral("merge"), QStringLiteral("--ff-only"), QStringLiteral("--"), ffTo}, QStringLiteral("快进到 ") + ffTo);
             else
                 flashStatus(what + QStringLiteral(" — 完成"));
             scheduleCheck(0);
             return;
         }
         scheduleCheck(0);
+        const QString errText = r.errorText();
         // "fatal: 'x' is already used by worktree at 'D:/y'" (older git: "is already checked out at")
         static const QRegularExpression reBusy(QStringLiteral("is already (?:used by worktree|checked out) at '([^']+)'"));
-        if (const auto m = reBusy.match(r.errorText()); m.hasMatch()) {
+        if (const auto m = reBusy.match(errText); m.hasMatch()) {
             explainWorktreeBusy(branch, m.captured(1));
             return;
         }
-        if (dirty) {
-            QMessageBox box(QMessageBox::Warning, QStringLiteral("切换分支"),
-                            what + QStringLiteral(" 失败：工作区里有未提交的修改与目标分支冲突。"), QMessageBox::NoButton, this);
-            setOutputText(&box, r.errorText(), true, QStringLiteral("可以先把修改贮藏起来（git stash）再切换，之后用 git stash pop 取回。"));
-            QPushButton* stash = box.addButton(QStringLiteral("贮藏修改后切换"), QMessageBox::AcceptRole);
-            box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-            prepareDialog(&box);
-            box.exec();
-            if (box.clickedButton() != stash)
+        const bool untrackedConflict = errText.contains(QLatin1String("untracked working tree files would be overwritten"));
+        const bool localConflict = allowStash && !untrackedConflict &&
+                                   (errText.contains(QLatin1String("local changes to the following files would be overwritten")) ||
+                                    errText.contains(QLatin1String("would be overwritten by checkout")) ||
+                                    errText.contains(QLatin1String("would be overwritten by merge")));
+        if (localConflict) {
+            QPointer<MainWindow> self(this);
+            QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Warning, QStringLiteral("切换分支"),
+                                                        what + QStringLiteral(" 失败：工作区里有未提交的修改与目标分支冲突。"),
+                                                        QMessageBox::NoButton, this);
+            setOutputText(box, errText, true, QStringLiteral("可以先把修改贮藏起来（git stash）再切换，之后用 git stash pop 取回。"));
+            QPushButton* stash = box->addButton(QStringLiteral("贮藏修改后切换"), QMessageBox::AcceptRole);
+            box->addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+            prepareDialog(box);
+            box->exec();
+            const bool doStash = self && box && box->clickedButton() == stash;
+            delete box;
+            if (!self || !doStash)
                 return;
+            if (writeBusy()) {
+                flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+                return;
+            }
+            ++m_writeOps;
+            pushBusyCursor();
             Git::runAsync({QStringLiteral("stash"), QStringLiteral("push"), QStringLiteral("-m"),
                            QStringLiteral("gitk-ng：切换到 %1 前自动贮藏").arg(branch)},
                           m_dir, this, [this, branch, track, ffTo](const Git::Result& s) {
-                              if (!s.ok()) {
-                                  warn(QStringLiteral("贮藏失败"), s.errorText());
-                                  scheduleCheck(0);
+                              QPointer<MainWindow> self(this);
+                              --m_writeOps;
+                              popBusyCursor();
+                              if (!s.ok() || s.out.contains("No local changes to save")) {
+                                  warn(QStringLiteral("贮藏失败"),
+                                       s.ok() ? QStringLiteral("没有可贮藏的已跟踪修改，无法自动完成切换。") : s.errorText());
+                                  if (self)
+                                      scheduleCheck(0);
                                   return;
                               }
-                              m_hasStaged = m_hasUnstaged = false; // don't offer stashing twice
-                              switchBranch(branch, track, ffTo);
+                              m_hasStaged = m_hasUnstaged = false;
+                              switchBranch(branch, track, ffTo, false);
                           });
             return;
         }
-        warn(QStringLiteral("操作失败"), what + QStringLiteral(" 失败"), r.errorText());
+        warn(QStringLiteral("操作失败"), what + QStringLiteral(" 失败"), errText);
     });
 }
 
 void MainWindow::createTag(const QByteArray& hash)
 {
-    QDialog dlg(this);
-    dlg.setWindowTitle(QStringLiteral("新建标签"));
-    auto* form = new QFormLayout(&dlg);
-    auto* name = new QLineEdit(&dlg);
-    auto* msg = new QLineEdit(&dlg);
+    QPointer<MainWindow> self(this);
+    QPointer<QDialog> dlg = new QDialog(this);
+    dlg->setWindowTitle(QStringLiteral("新建标签"));
+    auto* form = new QFormLayout(dlg);
+    auto* name = new QLineEdit(dlg);
+    auto* msg = new QLineEdit(dlg);
     msg->setPlaceholderText(QStringLiteral("留空则创建轻量标签"));
-    form->addRow(QStringLiteral("提交："), new QLabel(shortHash(hash), &dlg));
+    form->addRow(QStringLiteral("提交："), new QLabel(shortHash(hash), dlg));
     form->addRow(QStringLiteral("标签名称："), name);
     form->addRow(QStringLiteral("附注信息："), msg);
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
     bb->button(QDialogButtonBox::Ok)->setText(QStringLiteral("创建"));
     bb->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
     form->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    dlg.resize(420, dlg.sizeHint().height());
-    prepareDialog(&dlg);
-    if (dlg.exec() != QDialog::Accepted || name->text().trimmed().isEmpty())
+    connect(bb, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+    dlg->resize(420, dlg->sizeHint().height());
+    prepareDialog(dlg);
+    const int res = dlg->exec();
+    const bool ok = self && dlg && res == QDialog::Accepted;
+    const QString n = ok ? name->text().trimmed() : QString();
+    const QString m = ok ? msg->text().trimmed() : QString();
+    delete dlg;
+    if (!self || !ok || n.isEmpty())
         return;
-    const QString n = name->text().trimmed();
+    if (!isSafeRefName(n)) {
+        warn(QStringLiteral("无效的标签名"), QStringLiteral("标签名 “%1” 包含不允许的字符或以 “-” 开头。").arg(n));
+        return;
+    }
     const QString h = QString::fromLatin1(hash);
-    if (msg->text().trimmed().isEmpty())
-        runGitOp({QStringLiteral("tag"), n, h}, QStringLiteral("新建标签 ") + n);
+    if (m.isEmpty())
+        runGitOp({QStringLiteral("tag"), QStringLiteral("--"), n, h}, QStringLiteral("新建标签 ") + n);
     else
-        runGitOp({QStringLiteral("tag"), QStringLiteral("-a"), n, QStringLiteral("-m"), msg->text().trimmed(), h}, QStringLiteral("新建标签 ") + n);
+        runGitOp({QStringLiteral("tag"), QStringLiteral("-a"), QStringLiteral("-m"), m, QStringLiteral("--"), n, h}, QStringLiteral("新建标签 ") + n);
 }
 
 void MainWindow::exportPatch(const QByteArray& hash)
 {
+    QPointer<MainWindow> self(this);
     const QString h = QString::fromLatin1(hash);
     const QString file = QFileDialog::getSaveFileName(this, QStringLiteral("导出补丁"),
                                                       QDir(m_opts.repo.root).absoluteFilePath(h.left(10) + QStringLiteral(".patch")),
                                                       QStringLiteral("补丁文件 (*.patch *.diff);;所有文件 (*)"));
-    if (file.isEmpty())
+    if (!self || file.isEmpty())
         return;
-    Git::runAsync({QStringLiteral("format-patch"), QStringLiteral("-1"), QStringLiteral("--stdout"), h}, m_dir, this,
+    Git::runAsync({QStringLiteral("format-patch"), QStringLiteral("-1"), QStringLiteral("--stdout"), QStringLiteral("--end-of-options"), h}, m_dir, this,
                   [this, file](const Git::Result& r) {
                       if (!r.ok()) {
                           warn(QStringLiteral("导出失败"), r.errorText());
+                          return;
+                      }
+                      if (r.out.isEmpty()) {
+                          warn(QStringLiteral("无法导出补丁"), QStringLiteral("该提交没有可导出的单补丁内容（例如合并提交或空提交）。"));
                           return;
                       }
                       QFile f(file);
@@ -4617,9 +4999,10 @@ void MainWindow::showCommitMenu(const QPoint& pos)
     if (!m_list->selectionModel()->isRowSelected(row, QModelIndex()))
         selectRow(row, false);
     const QPoint gpos = m_list->viewport()->mapToGlobal(pos);
-    QMenu menu(this);
-    fillCommitMenu(&menu, row, gpos);
-    menu.exec(gpos);
+    QPointer<QMenu> menu = new QMenu(this);
+    fillCommitMenu(menu, row, gpos);
+    menu->exec(gpos);
+    delete menu;
 }
 
 void MainWindow::fillCommitMenu(QMenu* menu, int row, const QPoint& gpos)
@@ -4702,22 +5085,25 @@ void MainWindow::fillCommitMenu(QMenu* menu, int row, const QPoint& gpos)
         ch.item.enabled = !ch.item.current;
         if (ch.item.current)
             ch.item.info = QStringLiteral("当前分支");
-        ch.item.action = [this, b] { runGitOp({QStringLiteral("checkout"), b}, QStringLiteral("检出分支 ") + b); };
+        ch.item.action = [this, b] { switchBranch(b, QString(), QString()); };
         checkouts << ch;
+    }
+    QSet<QString> allLocals;
+    for (const QByteArray& line : m_refsRaw.split('\n')) {
+        const QList<QByteArray> f = line.split('\t');
+        if (f.size() >= 4 && f[3].startsWith("refs/heads/"))
+            allLocals.insert(QString::fromUtf8(f[3].mid(11)));
     }
     for (const QString& rb : remotes) {
         const QString local = rb.section(QLatin1Char('/'), 1);
-        if (local.isEmpty() || locals.contains(local))
+        if (local.isEmpty() || locals.contains(local) || allLocals.contains(local))
             continue;
         RefChoice ch;
         ch.menuText = QStringLiteral("检出为本地分支 “%1”（跟踪 %2）").arg(local, rb);
         ch.item.text = local;
         ch.item.group = QStringLiteral("远程分支（检出为跟踪它的本地分支）");
         ch.item.info = QStringLiteral("跟踪 ") + rb;
-        ch.item.action = [this, local, rb] {
-            runGitOp({QStringLiteral("checkout"), QStringLiteral("-b"), local, QStringLiteral("--track"), rb},
-                     QStringLiteral("检出本地分支 ") + local);
-        };
+        ch.item.action = [this, local, rb] { switchBranch(local, rb, QString()); };
         checkouts << ch;
     }
     if (checkouts.size() > kMenuRefs) {
@@ -4780,18 +5166,33 @@ void MainWindow::fillCommitMenu(QMenu* menu, int row, const QPoint& gpos)
         if (ch.item.current)
             ch.item.info = QStringLiteral("当前分支，不能删除");
         ch.item.action = [this, b] {
+            if (writeBusy()) {
+                flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+                return;
+            }
+            QPointer<MainWindow> self(this);
             if (!confirm(QStringLiteral("删除分支"), QStringLiteral("删除本地分支 “%1”？").arg(b), true))
                 return;
-            Git::runAsync({QStringLiteral("branch"), QStringLiteral("-d"), b}, m_dir, this, [this, b](const Git::Result& r) {
+            if (!self)
+                return;
+            if (writeBusy()) {
+                flashStatus(QStringLiteral("有 Git 写操作正在进行，请稍候…"));
+                return;
+            }
+            ++m_writeOps;
+            Git::runAsync({QStringLiteral("branch"), QStringLiteral("-d"), QStringLiteral("--"), b}, m_dir, this, [this, b](const Git::Result& r) {
+                QPointer<MainWindow> self(this);
+                --m_writeOps;
                 if (r.ok()) {
                     flashStatus(QStringLiteral("已删除分支 ") + b);
                 } else if (r.errorText().contains(QLatin1String("not fully merged"))) {
-                    if (confirm(QStringLiteral("强制删除"), QStringLiteral("分支 “%1” 尚未完全合并，仍要强制删除（-D）？").arg(b), true))
-                        runGitOp({QStringLiteral("branch"), QStringLiteral("-D"), b}, QStringLiteral("强制删除分支 ") + b);
+                    if (confirm(QStringLiteral("强制删除"), QStringLiteral("分支 “%1” 尚未完全合并，仍要强制删除（-D）？").arg(b), true) && self)
+                        runGitOp({QStringLiteral("branch"), QStringLiteral("-D"), QStringLiteral("--"), b}, QStringLiteral("强制删除分支 ") + b);
                 } else {
                     warn(QStringLiteral("删除失败"), r.errorText());
                 }
-                scheduleCheck(0);
+                if (self)
+                    scheduleCheck(0);
             });
         };
         deletes << ch;
@@ -4803,7 +5204,7 @@ void MainWindow::fillCommitMenu(QMenu* menu, int row, const QPoint& gpos)
         ch.item.group = QStringLiteral("标签");
         ch.item.action = [this, tg] {
             if (confirm(QStringLiteral("删除标签"), QStringLiteral("删除标签 “%1”？").arg(tg), true))
-                runGitOp({QStringLiteral("tag"), QStringLiteral("-d"), tg}, QStringLiteral("删除标签 ") + tg);
+                runGitOp({QStringLiteral("tag"), QStringLiteral("-d"), QStringLiteral("--"), tg}, QStringLiteral("删除标签 ") + tg);
         };
         deletes << ch;
     }
@@ -4837,8 +5238,9 @@ void MainWindow::setPathFilter(const QString& path)
 
 void MainWindow::openOtherRepo()
 {
+    QPointer<MainWindow> self(this);
     const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("打开仓库"), m_opts.repo.root);
-    if (dir.isEmpty())
+    if (!self || dir.isEmpty())
         return;
     const RepoInfo info = RepoInfo::discover(dir);
     if (!info.valid()) {
@@ -4856,17 +5258,19 @@ void MainWindow::openOtherRepo()
 
 void MainWindow::showAbout()
 {
-    QMessageBox box(QMessageBox::Information, QStringLiteral("关于 gitk-ng"),
-                    QStringLiteral("<h3>gitk-ng %1</h3>"
-                                   "<p>gitk 的现代化、高性能重写版（C++ / Qt %2）。</p>"
-                                   "<p>· 后台线程流式读取 <code>git log</code>，首屏即显<br>"
-                                   "· 增量泳道布局，按行自包含绘制<br>"
-                                   "· 虚拟化差异视图，十万行差异也能流畅滚动<br>"
-                                   "· 相邻提交差异预取 + LRU 缓存<br>"
-                                   "· 自动感知仓库变化并刷新</p>"
-                                   "<p>git：%3</p>")
-                        .arg(QStringLiteral(GITK_NG_VERSION), QString::fromLatin1(qVersion()), QDir::toNativeSeparators(Git::program()).toHtmlEscaped()),
-                    QMessageBox::Ok, this);
-    prepareDialog(&box);
-    box.exec();
+    QPointer<QMessageBox> box = new QMessageBox(
+        QMessageBox::Information, QStringLiteral("关于 gitk-ng"),
+        QStringLiteral("<h3>gitk-ng %1</h3>"
+                       "<p>gitk 的现代化、高性能重写版（C++ / Qt %2）。</p>"
+                       "<p>· 后台线程流式读取 <code>git log</code>，首屏即显<br>"
+                       "· 增量泳道布局，按行自包含绘制<br>"
+                       "· 虚拟化差异视图，十万行差异也能流畅滚动<br>"
+                       "· 相邻提交差异预取 + LRU 缓存<br>"
+                       "· 自动感知仓库变化并刷新</p>"
+                       "<p>git：%3</p>")
+            .arg(QStringLiteral(GITK_NG_VERSION), QString::fromLatin1(qVersion()), QDir::toNativeSeparators(Git::program()).toHtmlEscaped()),
+        QMessageBox::Ok, this);
+    prepareDialog(box);
+    box->exec();
+    delete box;
 }

@@ -35,6 +35,7 @@ class QSettings;
 class QSplitter;
 class QToolButton;
 class ZoomBubble;
+class WinDirWatcher;
 namespace Git {
 struct Result;
 }
@@ -107,6 +108,7 @@ private:
     void loadSettings();
     void saveSettings();
     void applyTheme();
+    void applyThemeChrome();
     void updateWindowTitle();
     void updateScopeButton();
     void updateNavButtons();
@@ -149,6 +151,8 @@ private:
     // ---- selection / diff
     void onCurrentRowChanged();
     void requestDiffForCurrent();
+    void refreshActiveDiff();
+    void scheduleDiffLoadingPlaceholder(const QString& key);
     DiffRequest requestForRow(int row) const;
     void onDiffLoaded(const DiffResultPtr& r);
     // The diff between two versions (`hash` empty: the work tree). `names` set: they are branches.
@@ -179,7 +183,7 @@ private:
     int currentRow() const;
 
     // ---- search
-    void runSearch();
+    void runSearch(bool jump = true);
     void findNext(bool forward);
     void jumpToFirstMatch();
     void updateMatchLabel();
@@ -204,6 +208,9 @@ private:
     void openPicker(const QString& title, const QString& placeholder, const QVector<PickerItem>& items, QWidget* anchor,
                     const QPoint& at = {});
     void runGitOp(const QStringList& args, const QString& what);
+    bool writeBusy() const { return m_writeOps > 0 || m_pullStarting || m_remoteOp == RemoteOp::Pull; }
+    void pushBusyCursor();
+    void popBusyCursor();
     bool confirm(const QString& title, const QString& text, bool danger = false);
     // A warning box; `text` (and `output`, the informative text) are limited as in setOutputText.
     void warn(const QString& title, const QString& text, const QString& output = {});
@@ -226,7 +233,8 @@ private:
     // Opens a work tree of this repository in its own window (or brings that window up).
     void openWorktreeWindow(const QString& path);
     // The menu of the repository path: copy / Explorer / the work trees / another repository.
-    void fillRepoMenu(QMenu* menu);
+    void fillRepoMenu(QMenu* menu, const QVector<WorktreeEntry>* trees = nullptr);
+    void openRepoMenu();
     // The work trees in a picker under the repository path; choosing one opens its window.
     void showWorktreePicker(const QVector<WorktreeEntry>& trees);
     // Branch preview: the log shows that branch only; HEAD, the work tree and the local changes
@@ -246,7 +254,7 @@ private:
     void restoreBranch(const BranchEntry& b);
     // Switches to local `branch`; with `track` set, creates it tracking that remote branch first.
     // `ffTo`: fast-forward to this ref after switching. Offers to stash conflicting local changes.
-    void switchBranch(const QString& branch, const QString& track, const QString& ffTo);
+    void switchBranch(const QString& branch, const QString& track, const QString& ffTo, bool allowStash = true);
     // ---- fetch / pull: one network operation at a time, in the background; cancellable,
     // progress in the status bar (and the branch popup)
     void startFetch();
@@ -359,6 +367,12 @@ private:
     // fetch / pull (the process of either)
     QPointer<QProcess> m_fetchProc;
     RemoteOp m_remoteOp = RemoteOp::None;
+    bool m_pullStarting = false;
+    int m_pullGen = 0;
+    bool m_pullIntegratingLatch = false;
+    bool m_remoteRefsDoneLatch = false;
+    int m_writeOps = 0;
+    int m_busyCursors = 0;
     QString m_pullBranch;    // the branch being updated
     QString m_pullFrom;      // where its commits come from ("origin/main")
     QByteArray m_pullBefore; // its tip before
@@ -383,7 +397,8 @@ private:
     bool m_initialLoad = true;
     bool m_clearOnFirstBatch = false;
     int m_loadedCount = 0;
-    QPointer<QProcess> m_refsProc, m_statusProc, m_checkProc, m_searchProc, m_selectProc, m_branchProc, m_worktreeProc;
+    QPointer<QProcess> m_refsProc, m_statusProc, m_checkProc, m_searchProc, m_selectProc, m_branchProc, m_worktreeProc, m_delCheckProc, m_repoMenuProc;
+    bool m_branchQueryOpen = false;
     QByteArray m_refsRaw;
     bool m_refsReady = false;
     bool m_statusReady = false;
@@ -399,6 +414,7 @@ private:
 
     // auto refresh
     QFileSystemWatcher* m_watcher = nullptr;
+    WinDirWatcher* m_winWatcher = nullptr;
     QTimer m_checkTimer;
     qint64 m_lastActivateCheck = -100000;
     QElapsedTimer m_uptime;
