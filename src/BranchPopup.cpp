@@ -5,8 +5,10 @@
 
 #include <QAbstractListModel>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QUrl>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -466,6 +468,10 @@ void BranchPopup::setBranches(const QVector<BranchEntry>& locals, const QVector<
     m_treesBtn->setText(QStringLiteral("工作树 · %1").arg(worktrees.size()));
     m_treesBtn->setVisible(worktrees.size() > 1);
     refilter();
+    if (isVisible()) {
+        updateDesiredListHeight();
+        fitToScreen();
+    }
 }
 
 void BranchPopup::setRemoteState(RemoteOp busy, const QString& text, const QString& tip, bool cancellable)
@@ -559,11 +565,15 @@ BranchPopup::RowButton BranchPopup::buttonAt(const QPoint& viewportPos, QModelIn
 void BranchPopup::requestPreview(const QModelIndex& index)
 {
     const BranchEntry* e = entryAt(index);
-    if (!e)
-        return;
-    const BranchEntry b = *e;
+    if (e)
+        requestPreview(*e);
+}
+
+void BranchPopup::requestPreview(const BranchEntry& b)
+{
+    const BranchEntry copy = b;
     close(); // deleted later: emitting afterwards is safe
-    emit previewRequested(b);
+    emit previewRequested(copy);
 }
 
 void BranchPopup::requestCompare(const BranchEntry& b, bool pickOther)
@@ -592,13 +602,19 @@ void BranchPopup::openWorktree(const WorktreeEntry& wt)
 void BranchPopup::requestDelete(const QModelIndex& index)
 {
     const BranchEntry* e = entryAt(index);
-    if (!e || e->remote)
+    if (e)
+        requestDelete(*e);
+}
+
+void BranchPopup::requestDelete(const BranchEntry& e)
+{
+    if (e.remote)
         return;
-    if (const QString why = deleteBlocker(*e); !why.isEmpty()) {
+    if (const QString why = deleteBlocker(e); !why.isEmpty()) {
         showPrompt(why.toHtmlEscaped());
         return;
     }
-    const BranchEntry b = *e;
+    const BranchEntry b = e;
     emit deleteRequested(b);
 }
 
@@ -625,8 +641,8 @@ QMenu* BranchPopup::rowMenu(const QPoint& pos)
                                         [this, w] { openWorktree(w); });
         open->setObjectName(QStringLiteral("openWorktree"));
         open->setEnabled(!w.current && !w.prunable);
-        menu->addAction(QStringLiteral("在资源管理器中打开"), this, [native] {
-            QProcess::startDetached(QStringLiteral("explorer.exe"), {native});
+        menu->addAction(QStringLiteral("在资源管理器中打开"), this, [path = w.path] {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
         })->setEnabled(!w.prunable);
         menu->addAction(QStringLiteral("复制路径"), this, [native] { QGuiApplication::clipboard()->setText(native); });
         return menu;
@@ -646,11 +662,11 @@ QMenu* BranchPopup::rowMenu(const QPoint& pos)
                                             close();
                                             emit worktreeChosen(path);
                                         })
-                      : menu->addAction(switchText, this, [this, idx = QPersistentModelIndex(idx)] { activate(idx); });
+                      : menu->addAction(switchText, this, [this, b] { activateBranch(b); });
     sw->setObjectName(QStringLiteral("switchBranch"));
     sw->setEnabled(!b.current);
     QAction* pv = menu->addAction(QStringLiteral("预览提交历史（不切换）\tCtrl+Enter"), this,
-                                  [this, idx = QPersistentModelIndex(idx)] { requestPreview(idx); });
+                                  [this, b] { requestPreview(b); });
     pv->setObjectName(QStringLiteral("previewBranch"));
     pv->setEnabled(rowButtons(b).contains(RowButton::Preview));
     // the branch is the old side, the other one the new side (as "与 HEAD 比较" of a commit)
@@ -669,7 +685,7 @@ QMenu* BranchPopup::rowMenu(const QPoint& pos)
             delText = QStringLiteral("删除分支（当前分支不能删除）");
         else if (!b.otherWorktree.isEmpty())
             delText = QStringLiteral("删除分支（已在其他工作树检出）");
-        QAction* del = menu->addAction(delText, this, [this, idx = QPersistentModelIndex(idx)] { requestDelete(idx); });
+        QAction* del = menu->addAction(delText, this, [this, b] { requestDelete(b); });
         del->setObjectName(QStringLiteral("deleteBranch"));
         del->setEnabled(deleteBlocker(b).isEmpty());
     }
@@ -695,8 +711,10 @@ void BranchPopup::showPrompt(const QString& text, const QString& actionText, std
         w->style()->polish(w);
     }
     m_prompt->show();
-    if (isVisible())
+    if (isVisible()) {
         fitToScreen();
+        m_filter->setFocus(Qt::PopupFocusReason);
+    }
 }
 
 void BranchPopup::hidePrompt()
@@ -767,6 +785,8 @@ void BranchPopup::refilter()
     }
     if (!tokens.isEmpty() && local.empty() && remote.empty() && trees.empty())
         rows.push_back({RowEmpty, -1, QStringLiteral("没有匹配的分支"), {}});
+    m_delegate->hoverRow = -1;
+    m_delegate->hoverButton = RowButton::None;
     m_model->setRows(std::move(rows));
     m_list->scrollToTop();
     if (!tokens.isEmpty()) // Enter switches to the best match
@@ -812,9 +832,13 @@ void BranchPopup::activate(const QModelIndex& index)
         return;
     }
     const BranchEntry* entry = entryAt(index);
-    if (!entry)
-        return;
-    const BranchEntry e = *entry;
+    if (entry)
+        activateBranch(*entry);
+}
+
+void BranchPopup::activateBranch(const BranchEntry& entry)
+{
+    const BranchEntry e = entry;
     if (!e.otherWorktree.isEmpty()) {
         // git refuses to check out a branch that another work tree has checked out
         const QString local = e.remote ? e.name.section(QLatin1Char('/'), 1) : e.name;
@@ -907,10 +931,12 @@ bool BranchPopup::eventFilter(QObject* o, QEvent* e)
             const RowButton b = me->button() == Qt::LeftButton ? buttonAt(me->position().toPoint(), &idx) : RowButton::None;
             if (b != RowButton::None) {
                 m_eatRelease = true; // no "clicked": that would switch to the branch
-                if (b == RowButton::Delete)
-                    requestDelete(idx);
-                else
-                    requestPreview(idx);
+                if (e->type() == QEvent::MouseButtonPress) {
+                    if (b == RowButton::Delete)
+                        requestDelete(idx);
+                    else
+                        requestPreview(idx);
+                }
                 return true;
             }
             break;
@@ -945,7 +971,12 @@ bool BranchPopup::eventFilter(QObject* o, QEvent* e)
 void BranchPopup::keyPressEvent(QKeyEvent* e)
 {
     if (e->key() == Qt::Key_Escape) {
-        close();
+        if (m_prompt->isVisible())
+            hidePrompt();
+        else if (!m_filter->text().isEmpty())
+            m_filter->clear();
+        else
+            close();
         return;
     }
     QFrame::keyPressEvent(e);
@@ -962,10 +993,22 @@ void BranchPopup::mousePressEvent(QMouseEvent* e)
     QFrame::mousePressEvent(e);
 }
 
+void BranchPopup::updateDesiredListHeight()
+{
+    int contentH = 0;
+    for (int r = 0; r < m_model->rowCount(); ++r)
+        contentH += m_delegate->sizeHint({}, m_model->index(r)).height();
+    const int rowH = m_delegate->rowHeight();
+    m_listWant = std::min(std::max(contentH, rowH), rowH * 16);
+}
+
 void BranchPopup::showBelow(QWidget* anchor)
 {
     m_anchor = anchor;
-    const QRect avail = anchor->screen()->availableGeometry();
+    QScreen* scr = anchor ? anchor->screen() : screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1280, 800);
     const QFontMetrics fm(Theme::uiFont());
     QFont bold = Theme::uiFont();
     bold.setWeight(QFont::Bold);
@@ -988,14 +1031,11 @@ void BranchPopup::showBelow(QWidget* anchor)
     for (QToolButton* b : {m_newBtn, m_pullBtn, m_fetchBtn, m_treesBtn})
         if (!b->isHidden())
             footW += b->sizeHint().width() + 2;
-    const int w = std::clamp(std::max(widest + 12 /*list margins*/ + 12 /*scroll bar*/ + 4, footW), 400, std::min(760, avail.width() - 16));
+    const int cap = std::max(1, std::min(760, avail.width() - 16));
+    const int w = std::min(std::max(std::max(widest + 12 /*list margins*/ + 12 /*scroll bar*/ + 4, footW), 400), cap);
 
     // at most ~16 rows; the list scrolls beyond that, and never runs past the screen bottom
-    int contentH = 0;
-    for (int r = 0; r < m_model->rowCount(); ++r)
-        contentH += m_delegate->sizeHint({}, m_model->index(r)).height();
-    const int rowH = m_delegate->rowHeight();
-    m_listWant = std::min(std::max(contentH, rowH), rowH * 16);
+    updateDesiredListHeight();
     setFixedWidth(w);
     fitToScreen();
     show();
@@ -1007,10 +1047,14 @@ void BranchPopup::showBelow(QWidget* anchor)
 void BranchPopup::fitToScreen()
 {
     QScreen* scr = m_anchor ? m_anchor->screen() : screen();
-    const QRect avail = scr->availableGeometry();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1280, 800);
     const int rowH = m_delegate->rowHeight();
     QPoint at = m_anchor ? m_anchor->mapToGlobal(QPoint(0, m_anchor->height() + 4)) : pos();
-    auto fit = [this](int listH) {
+    int curListH = m_listWant;
+    auto fit = [this, &curListH](int listH) {
+        curListH = listH;
         m_list->setFixedHeight(listH);
         layout()->invalidate();
         layout()->activate();
@@ -1019,7 +1063,9 @@ void BranchPopup::fitToScreen()
     };
     fit(m_listWant);
     if (at.y() + height() > avail.bottom() - 8)
-        fit(std::max(rowH * 5, m_listWant - (at.y() + height() - (avail.bottom() - 8))));
+        fit(std::max(std::min(rowH * 5, m_listWant), m_listWant - (at.y() + height() - (avail.bottom() - 8))));
+    if (height() > avail.height() - 16)
+        fit(std::max(rowH, curListH - (height() - (avail.height() - 16))));
     at.setX(std::clamp(at.x(), avail.left() + 8, std::max(avail.left() + 8, avail.right() - width() - 8)));
     at.setY(std::max(avail.top(), std::min(at.y(), avail.bottom() - height())));
     move(at);

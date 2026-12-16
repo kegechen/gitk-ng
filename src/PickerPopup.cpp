@@ -440,11 +440,11 @@ void PickerPopup::popUp()
     QScreen* scr = m_anchor ? m_anchor->screen() : QGuiApplication::screenAt(m_at);
     if (!scr)
         scr = QGuiApplication::primaryScreen();
-    const QRect avail = scr->availableGeometry();
+    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1280, 800);
     const QFontMetrics fm(m_delegate->font()), fb(m_delegate->bold());
     // as wide as the widest row wants (a path counts up to a part of it), within the limits
     int widest = std::max(fm.horizontalAdvance(m_filter->placeholderText()) + 2 * fm.height() + 24,
-                          m_title->isVisible() ? fm.horizontalAdvance(m_title->text()) + 8 : 0);
+                          !m_title->isHidden() ? fm.horizontalAdvance(m_title->text()) + 8 : 0);
     QStringList groups;
     for (const PickerItem& it : std::as_const(m_model->items)) {
         if (!it.group.isEmpty() && !groups.contains(it.group)) {
@@ -458,7 +458,7 @@ void PickerPopup::popUp()
             w += 16 + std::min(fm.horizontalAdvance(it.info), 240);
         widest = std::max(widest, w);
     }
-    const int cap = std::min(kMaxWidth, avail.width() - 16);
+    const int cap = std::max(1, std::min(kMaxWidth, avail.width() - 16));
     setFixedWidth(std::min(std::max(widest + 12 /*list margins*/ + 12 /*scroll bar*/ + 4, kMinWidth), cap));
 
     // at most kMaxRows rows; the list scrolls beyond that, and never runs past the screen
@@ -479,10 +479,12 @@ void PickerPopup::fitToScreen()
     QScreen* scr = m_anchor ? m_anchor->screen() : QGuiApplication::screenAt(m_at);
     if (!scr)
         scr = QGuiApplication::primaryScreen();
-    const QRect avail = scr->availableGeometry();
+    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1280, 800);
     const int rowH = m_delegate->rowHeight();
     QPoint at = m_anchor ? m_anchor->mapToGlobal(QPoint(0, m_anchor->height() + 4)) : m_at;
-    auto fit = [this](int listH) {
+    int curListH = m_listWant;
+    auto fit = [this, &curListH](int listH) {
+        curListH = listH;
         m_list->setFixedHeight(listH);
         layout()->invalidate();
         layout()->activate();
@@ -492,7 +494,7 @@ void PickerPopup::fitToScreen()
     if (at.y() + height() > avail.bottom() - 8)
         fit(std::max(std::min(rowH * kMinRows, m_listWant), m_listWant - (at.y() + height() - (avail.bottom() - 8))));
     if (height() > avail.height() - 16) // a very small screen
-        fit(std::max(rowH, m_listWant - (height() - (avail.height() - 16))));
+        fit(std::max(rowH, curListH - (height() - (avail.height() - 16))));
     at.setX(std::clamp(at.x(), avail.left() + 8, std::max(avail.left() + 8, avail.right() - width() - 8)));
     at.setY(std::max(avail.top(), std::min(at.y(), avail.bottom() - height())));
     move(at);

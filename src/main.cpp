@@ -37,16 +37,30 @@ const char* const kUsage =
 void printConsole(const char* text)
 {
 #ifdef Q_OS_WIN
-    // GUI subsystem: only print when started from a console.
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+    auto writeHandle = [&](HANDLE h) -> bool {
+        if (!h || h == INVALID_HANDLE_VALUE)
+            return false;
+        DWORD mode = 0;
+        if (GetConsoleMode(h, &mode)) {
+            DWORD written = 0;
+            const QString s = QString::fromUtf8(text);
+            return WriteConsoleW(h, s.utf16(), DWORD(s.size()), &written, nullptr) != 0;
+        }
+        const QByteArray bytes(text);
         DWORD written = 0;
-        const QString s = QString::fromUtf8(text);
-        WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), s.utf16(), DWORD(s.size()), &written, nullptr);
+        return WriteFile(h, bytes.constData(), DWORD(bytes.size()), &written, nullptr) != 0;
+    };
+    if (writeHandle(GetStdHandle(STD_OUTPUT_HANDLE)))
+        return;
+    // GUI subsystem: attach to the parent console if stdout was not already inherited/redirected.
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        writeHandle(GetStdHandle(STD_OUTPUT_HANDLE));
         FreeConsole();
         return;
     }
 #endif
     std::fputs(text, stdout);
+    std::fflush(stdout);
 }
 
 bool isRepoRoot(const QString& dir)
@@ -64,34 +78,50 @@ int main(int argc, char* argv[])
 #ifdef Q_OS_WIN
     {
         int n = 0;
-        LPWSTR* w = CommandLineToArgvW(GetCommandLineW(), &n);
-        for (int i = 1; i < n; ++i)
-            args << QString::fromWCharArray(w[i]);
-        LocalFree(w);
+        if (LPWSTR* w = CommandLineToArgvW(GetCommandLineW(), &n)) {
+            for (int i = 1; i < n; ++i)
+                args << QString::fromWCharArray(w[i]);
+            LocalFree(w);
+        }
     }
 #else
     for (int i = 1; i < argc; ++i)
         args << QString::fromLocal8Bit(argv[i]);
 #endif
 
+    auto takesSeparateValue = [](const QString& opt) {
+        static const QStringList kValOpts = {
+            QStringLiteral("-n"),      QStringLiteral("--max-count"), QStringLiteral("--skip"),
+            QStringLiteral("--since"), QStringLiteral("--after"),     QStringLiteral("--until"),
+            QStringLiteral("--before"), QStringLiteral("--author"),   QStringLiteral("--committer"),
+            QStringLiteral("--grep"),  QStringLiteral("-S"),          QStringLiteral("-G"),
+            QStringLiteral("-L"),
+        };
+        return kValOpts.contains(opt);
+    };
+
     LaunchOptions opts;
     QString repoDir;
     bool newWindow = false;
     QStringList positional;
-    bool afterDashes = false;
+    bool hasDashes = false;
     for (int i = 0; i < args.size(); ++i) {
         const QString& a = args[i];
-        if (afterDashes) {
+        if (hasDashes) {
             opts.paths << a;
         } else if (a == QLatin1String("--")) {
-            afterDashes = true;
+            hasDashes = true;
         } else if (a == QLatin1String("-h") || a == QLatin1String("--help") || a == QLatin1String("/?")) {
             printConsole(kUsage);
             return 0;
         } else if (a == QLatin1String("--version")) {
             printConsole("gitk-ng " GITK_NG_VERSION "\n");
             return 0;
-        } else if (a == QLatin1String("-C") && i + 1 < args.size()) {
+        } else if (a == QLatin1String("-C")) {
+            if (i + 1 >= args.size()) {
+                printConsole("错误：-C 缺少目录参数\n");
+                return 2;
+            }
             repoDir = args[++i];
         } else if (a.startsWith(QLatin1String("--repo="))) {
             repoDir = a.mid(7);
@@ -104,30 +134,71 @@ int main(int argc, char* argv[])
             newWindow = true;
         } else if (a.startsWith(QLatin1Char('-'))) {
             opts.revs << a; // git log option (e.g. --since=..., --author=...)
+            if (takesSeparateValue(a) && i + 1 < args.size() && args[i + 1] != QLatin1String("--"))
+                opts.revs << args[++i];
         } else {
             positional << a;
         }
     }
 
     // A leading directory argument that is a repository root (e.g. "Open with")
-    // selects the repository; other existing paths become path filters, the rest revisions.
+    // selects the repository; when "--" was given, every positional before it is a revision.
     if (repoDir.isEmpty() && !positional.isEmpty() && QFileInfo(positional.front()).isDir() &&
         (isRepoRoot(positional.front()) || !RepoInfo::discover(QDir::currentPath()).valid())) {
         repoDir = positional.takeFirst();
     }
-    const QString start = repoDir.isEmpty() ? QDir::currentPath() : QFileInfo(repoDir).absoluteFilePath();
+    QString start = repoDir.isEmpty() ? QDir::currentPath() : QFileInfo(repoDir).absoluteFilePath();
     opts.repo = RepoInfo::discover(start);
     for (const QString& p : std::as_const(positional)) {
-        if (opts.paths.isEmpty() && !QFileInfo::exists(QDir(start).absoluteFilePath(p)))
+        if (hasDashes) {
             opts.revs << p;
-        else
+        } else if (opts.paths.isEmpty() && !QFileInfo::exists(QDir(start).absoluteFilePath(p))) {
+            opts.revs << p;
+        } else {
             opts.paths << p;
+        }
     }
 
 #ifdef Q_OS_WIN
-    if (opts.repo.valid() && !newWindow && opts.revs.isEmpty() && opts.paths.isEmpty() && opts.select.isEmpty() &&
-        activateRunningWindow(opts.repo.root)) // the same work tree is already open
-        return 0;
+    struct LaunchMutex {
+        HANDLE h = nullptr;
+        bool locked = false;
+        void acquire(const QString& root)
+        {
+            if (root.isEmpty())
+                return;
+            const QString canon = QFileInfo(root).canonicalFilePath();
+            const QByteArray u = QDir::cleanPath(canon.isEmpty() ? root : canon).toLower().toUtf8();
+            quint32 hash = 2166136261u;
+            for (unsigned char c : u)
+                hash = (hash ^ c) * 16777619u;
+            const QString name = QStringLiteral("Local\\gitk-ng-launch-%1").arg(hash, 8, 16, QLatin1Char('0'));
+            h = CreateMutexW(nullptr, FALSE, reinterpret_cast<LPCWSTR>(name.utf16()));
+            if (h) {
+                const DWORD r = WaitForSingleObject(h, 5000);
+                locked = (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED);
+            }
+        }
+        void release()
+        {
+            if (locked && h) {
+                ReleaseMutex(h);
+                locked = false;
+            }
+            if (h) {
+                CloseHandle(h);
+                h = nullptr;
+            }
+        }
+        ~LaunchMutex() { release(); }
+    } launchMutex;
+
+    const bool singleInstance = opts.repo.valid() && !newWindow && opts.revs.isEmpty() && opts.paths.isEmpty() && opts.select.isEmpty();
+    if (singleInstance) {
+        launchMutex.acquire(opts.repo.root);
+        if (activateRunningWindow(opts.repo.root)) // the same work tree is already open
+            return 0;
+    }
 #endif
 
     // ---- UI
@@ -153,8 +224,9 @@ int main(int argc, char* argv[])
     }
     QApplication::setFont(Theme::uiFont());
     traceMark("theme");
+#ifdef GITK_NG_ENABLE_PROBE
     if (qEnvironmentVariableIsSet("GITK_NG_PROBE")) {
-        // GITK_NG_PROBE="Family A,Family B|text;Family C|text2" measures font resolution cost
+        // GITK_NG_PROBE="Family A,Family B|text;Family C|text2" measures font resolution cost on the GUI thread
         { QFontMetrics fm(QFont(QStringLiteral("Segoe UI"))); fm.height(); }
         traceMark("probe_db");
         const QStringList cases = qEnvironmentVariable("GITK_NG_PROBE").split(QLatin1Char(';'));
@@ -164,40 +236,19 @@ int main(int argc, char* argv[])
             names << QByteArray("probe") + QByteArray::number(i) + "_text";
         }
         for (int i = 0; i < cases.size(); ++i) {
-            QString fam = cases[i].section(QLatin1Char('|'), 0, 0);
+            const QString fam = cases[i].section(QLatin1Char('|'), 0, 0);
             const QString text = cases[i].section(QLatin1Char('|'), 1);
-            if (fam == QLatin1String("P")) { // populate every family on a worker, one lock per family
-                std::thread t([&, i] {
-                    const QStringList all = QFontDatabase::families();
-                    traceMark(names[2 * i].constData());
-                    for (const QString& a : all)
-                        QFontDatabase::writingSystems(a);
-                    traceMark(names[2 * i + 1].constData());
-                });
-                t.join();
-                continue;
-            }
-            const bool onThread = fam.startsWith(QLatin1String("T:")); // "T:" prefix: run on a worker thread
-            if (onThread)
-                fam = fam.mid(2);
-            auto body = [&, fam, text, i] {
-                QFont f;
-                f.setFamilies(fam.split(QLatin1Char(',')));
-                if (fam.contains(QLatin1String("Mono")) || fam.contains(QLatin1String("Consolas")))
-                    f.setStyleHint(QFont::Monospace);
-                { QFontMetrics fm(f); fm.height(); }
-                traceMark(names[2 * i].constData());
-                { QFontMetrics fm(f); fm.horizontalAdvance(text); }
-                traceMark(names[2 * i + 1].constData());
-            };
-            if (onThread) {
-                std::thread t(body);
-                t.join();
-            } else {
-                body();
-            }
+            QFont f;
+            f.setFamilies(fam.split(QLatin1Char(',')));
+            if (fam.contains(QLatin1String("Mono")) || fam.contains(QLatin1String("Consolas")))
+                f.setStyleHint(QFont::Monospace);
+            { QFontMetrics fm(f); fm.height(); }
+            traceMark(names[2 * i].constData());
+            { QFontMetrics fm(f); fm.horizontalAdvance(text); }
+            traceMark(names[2 * i + 1].constData());
         }
     }
+#endif
 
     while (!opts.repo.valid()) {
         QMessageBox box(QMessageBox::Question, QStringLiteral("gitk-ng"),
@@ -210,6 +261,7 @@ int main(int argc, char* argv[])
         const QString dir = QFileDialog::getExistingDirectory(nullptr, QStringLiteral("选择 Git 仓库"), start);
         if (dir.isEmpty())
             return 1;
+        start = dir;
         opts.repo = RepoInfo::discover(dir);
         opts.revs.clear();
         opts.paths.clear();
@@ -217,6 +269,9 @@ int main(int argc, char* argv[])
 
     auto* w = new MainWindow(opts);
     w->setAttribute(Qt::WA_DeleteOnClose);
+#ifdef Q_OS_WIN
+    launchMutex.release();
+#endif
     traceMark("window_created");
     w->show();
     traceMark("shown");

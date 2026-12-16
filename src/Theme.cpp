@@ -305,9 +305,14 @@ void Theme::applyWindowFrame(QWidget* w)
     // offscreen / minimal platforms (tests): winId() is not an HWND
     if (!w || QGuiApplication::platformName() != QLatin1String("windows"))
         return;
+    const Qt::WindowFlags flags = w->windowFlags();
+    const Qt::WindowType wt = w->windowType();
+    if ((flags & Qt::FramelessWindowHint) || wt == Qt::Popup || wt == Qt::ToolTip)
+        return;
     const HWND hwnd = reinterpret_cast<HWND>(w->winId());
     const BOOL dark = g_theme.dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark);
+    if (FAILED(DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark)))
+        DwmSetWindowAttribute(hwnd, 19 /*Win10 1809-1909*/, &dark, sizeof dark);
     const QColor c = g_theme.window;
     const COLORREF caption = RGB(c.red(), c.green(), c.blue());
     DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &caption, sizeof caption);
@@ -327,23 +332,31 @@ static int CALLBACK fontFoundProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LP
 }
 #endif
 
-// Asks GDI directly: QFontDatabase::hasFamily() would populate Qt's whole font database,
-// which is exactly the cost we avoid.
-static bool installed(const QString& family)
+// Asks GDI first (fast, avoids populating QFontDatabase on startup for default families);
+// falls back to QFontDatabase only for user-selected / long (>= LF_FACESIZE) family names.
+static bool installed(const QString& family, bool allowFontDbFallback = false)
 {
-#ifdef Q_OS_WIN
-    if (family.isEmpty() || family.size() >= LF_FACESIZE)
+    if (family.isEmpty())
         return false;
-    HDC dc = GetDC(nullptr);
-    LOGFONTW lf{};
-    lf.lfCharSet = DEFAULT_CHARSET;
-    family.toWCharArray(lf.lfFaceName);
-    bool found = false;
-    EnumFontFamiliesExW(dc, &lf, fontFoundProc, reinterpret_cast<LPARAM>(&found), 0);
-    ReleaseDC(nullptr, dc);
-    return found;
+#ifdef Q_OS_WIN
+    if (family.size() < LF_FACESIZE) {
+        if (HDC dc = GetDC(nullptr)) {
+            LOGFONTW lf{};
+            lf.lfCharSet = DEFAULT_CHARSET;
+            family.toWCharArray(lf.lfFaceName);
+            bool found = false;
+            EnumFontFamiliesExW(dc, &lf, fontFoundProc, reinterpret_cast<LPARAM>(&found), 0);
+            ReleaseDC(nullptr, dc);
+            if (found)
+                return true;
+            if (!allowFontDbFallback)
+                return false;
+        }
+    }
+    return QGuiApplication::instance() && QFontDatabase::hasFamily(family);
 #else
-    return !family.isEmpty();
+    Q_UNUSED(allowFontDbFallback);
+    return !QGuiApplication::instance() || QFontDatabase::hasFamily(family);
 #endif
 }
 
@@ -351,7 +364,7 @@ static bool installed(const QString& family)
 static QString pickFamily(std::initializer_list<const char*> candidates)
 {
     for (const char* name : candidates)
-        if (installed(QString::fromLatin1(name)))
+        if (installed(QString::fromLatin1(name), false))
             return QString::fromLatin1(name);
     return QString::fromLatin1(*candidates.begin());
 }
@@ -376,8 +389,8 @@ QString Theme::defaultMonoFamily()
 void Theme::setFontChoice(const QString& ui, const QString& mono)
 {
     // one that is not installed (settings from another machine) means the default
-    g_uiChoice = installed(ui) ? ui : QString();
-    g_monoChoice = installed(mono) ? mono : QString();
+    g_uiChoice = installed(ui, true) ? ui : QString();
+    g_monoChoice = installed(mono, true) ? mono : QString();
 }
 
 QString Theme::uiChoice()
@@ -427,14 +440,22 @@ QFont Theme::iconFont(qreal pt)
     return f;
 }
 
-static std::thread g_fontWarmUp;
+struct FontWarmUpGuard {
+    std::thread t;
+    ~FontWarmUpGuard()
+    {
+        if (t.joinable())
+            t.join();
+    }
+};
+static FontWarmUpGuard g_fontWarmUp;
 
 void Theme::warmUpFontFallbacks()
 {
-    if (g_fontWarmUp.joinable())
+    if (g_fontWarmUp.t.joinable())
         return;
     traceMark("font_warmup_begin");
-    g_fontWarmUp = std::thread([] {
+    g_fontWarmUp.t = std::thread([] {
         const QStringList all = QFontDatabase::families(); // the expensive full population
         for (const QString& f : all)
             QFontDatabase::writingSystems(f); // one short lock per family
@@ -444,8 +465,8 @@ void Theme::warmUpFontFallbacks()
 
 void Theme::waitFontWarmUp()
 {
-    if (g_fontWarmUp.joinable())
-        g_fontWarmUp.join();
+    if (g_fontWarmUp.t.joinable())
+        g_fontWarmUp.t.join();
 }
 
 int Theme::zoom()

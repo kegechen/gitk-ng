@@ -112,9 +112,13 @@ private:
     void refilter();
     void moveSelection(int steps);
     void activate(const QModelIndex& index);
+    void activateBranch(const BranchEntry& e);
     void requestDelete(const QModelIndex& index);
+    void requestDelete(const BranchEntry& e);
     void requestPreview(const QModelIndex& index);
+    void requestPreview(const BranchEntry& b);
     void requestCompare(const BranchEntry& b, bool pickOther);
+    void updateDesiredListHeight();
     void openWorktree(const WorktreeEntry& wt);
     void showWorktrees(); // scrolls to the work tree group and selects the first other one
     void showRowMenu(const QPoint& pos);
