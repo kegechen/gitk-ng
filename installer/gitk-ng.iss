@@ -75,13 +75,13 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 ; HKA: the user's classes for a per-user install, the machine's for an all-users one
 Root: HKA; Subkey: "Software\Classes\Directory\shell\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{cm:ContextMenuText}"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\shell\{#AppName}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"""; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\Directory\shell\{#AppName}\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" -C ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\{#AppName}\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" -C ""%1\."""; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\{#AppName}"; ValueType: string; ValueName: ""; ValueData: "{cm:ContextMenuText}"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\{#AppName}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"""; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\{#AppName}\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" -C ""%V"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\{#AppName}\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" -C ""%V\."""; Tasks: contextmenu
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent unchecked runasoriginaluser
 
 [Code]
 // PATH: the user's for a per-user install, the machine's for an all-users one.
@@ -101,35 +101,91 @@ begin
     Result := 'Environment';
 end;
 
+function MarkerKey: String;
+begin
+  Result := 'Software\{#AppName}\Install';
+end;
+
+function NormalizePathItem(S: String): String;
+begin
+  Result := Trim(S);
+  if (Length(Result) >= 2) and (Result[1] = '"') and (Result[Length(Result)] = '"') then
+    Result := Copy(Result, 2, Length(Result) - 2);
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
 procedure AddToPath(Dir: String);
 var
-  Paths: String;
+  Paths, Rest, Item, NormDir: String;
+  P: Integer;
 begin
-  if not RegQueryStringValue(EnvRoot, EnvKey, 'Path', Paths) then
+  if RegValueExists(EnvRoot, EnvKey, 'Path') then begin
+    if not RegQueryStringValue(EnvRoot, EnvKey, 'Path', Paths) then
+      exit; // non-string or unreadable: never overwrite existing PATH
+  end else
     Paths := '';
-  if Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';') > 0 then
-    exit;
+
+  NormDir := NormalizePathItem(Dir);
+  Rest := Paths;
+  while Rest <> '' do begin
+    P := Pos(';', Rest);
+    if P > 0 then begin
+      Item := Copy(Rest, 1, P - 1);
+      Delete(Rest, 1, P);
+    end else begin
+      Item := Rest;
+      Rest := '';
+    end;
+    if CompareText(NormalizePathItem(Item), NormDir) = 0 then
+      exit; // already present (do not mark as added by us)
+  end;
+
   if (Paths <> '') and (Paths[Length(Paths)] <> ';') then
     Paths := Paths + ';';
-  RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', Paths + Dir);
+  if RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', Paths + Dir) then
+    RegWriteDWordValue(EnvRoot, MarkerKey, 'AddedToPath', 1);
 end;
 
 procedure RemoveFromPath(Dir: String);
 var
-  Paths: String;
+  Paths, Rest, Item, OutPaths, NormDir: String;
+  Added: Cardinal;
   P: Integer;
+  Removed: Boolean;
 begin
+  if (not RegQueryDWordValue(EnvRoot, MarkerKey, 'AddedToPath', Added)) or (Added = 0) then
+    exit;
   if not RegQueryStringValue(EnvRoot, EnvKey, 'Path', Paths) then
     exit;
-  // in ';' + Paths + ';' the entry starts at P + 1, i.e. at P in Paths
-  P := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';');
-  if P = 0 then
-    exit;
-  if P > 1 then
-    Delete(Paths, P - 1, Length(Dir) + 1) // with the ';' before it
-  else
-    Delete(Paths, 1, Length(Dir) + 1);    // the first one: with the ';' after it
-  RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', Paths);
+
+  NormDir := NormalizePathItem(Dir);
+  Rest := Paths;
+  OutPaths := '';
+  Removed := False;
+  while Rest <> '' do begin
+    P := Pos(';', Rest);
+    if P > 0 then begin
+      Item := Copy(Rest, 1, P - 1);
+      Delete(Rest, 1, P);
+    end else begin
+      Item := Rest;
+      Rest := '';
+    end;
+    if CompareText(NormalizePathItem(Item), NormDir) = 0 then begin
+      Removed := True;
+    end else if Item <> '' then begin
+      if OutPaths <> '' then
+        OutPaths := OutPaths + ';';
+      OutPaths := OutPaths + Item;
+    end;
+  end;
+
+  if Removed then
+    RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', OutPaths);
+  RegDeleteValue(EnvRoot, MarkerKey, 'AddedToPath');
+  RegDeleteKeyIfEmpty(EnvRoot, MarkerKey);
+  RegDeleteKeyIfEmpty(EnvRoot, 'Software\{#AppName}');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

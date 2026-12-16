@@ -8,11 +8,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # the GitHub release of a tag
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-2025
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -69,18 +71,24 @@ jobs:
         env:
           # 7.1 is the first release with the Simplified Chinese translation (the runner has 6.x)
           INNO_VERSION: 7.1.1
+          INNO_SHA256: 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0
         run: |
           $file = "innosetup-$env:INNO_VERSION-x64.exe"
           $tag = 'is-' + $env:INNO_VERSION.Replace('.', '_')
           $exe = Join-Path $env:RUNNER_TEMP $file
           Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/$file" -OutFile $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:INNO_SHA256) {
+            throw "SHA-256 mismatch on ${file}: got $hash, expected $env:INNO_SHA256"
+          }
           $sig = Get-AuthenticodeSignature $exe
           "$file signed by: $($sig.SignerCertificate.Subject) ($($sig.Status))"
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Pyrsys B.V.,*') { # Inno Setup's publisher
             throw "unexpected signature on $file"
           }
           $inno = Join-Path $env:RUNNER_TEMP 'inno'
-          Start-Process $exe -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$inno"
+          $p = Start-Process $exe -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$inno"
+          if ($p.ExitCode) { throw "Inno Setup install failed: $($p.ExitCode)" }
           if (-not (Test-Path "$inno\ISCC.exe")) { throw 'ISCC.exe not found' }
           if (-not (Test-Path "$inno\Languages\ChineseSimplified.isl")) { throw 'no ChineseSimplified.isl' }
           & "$inno\ISCC.exe" /Qp "/DAppVersion=${{ steps.version.outputs.version }}" installer\gitk-ng.iss
@@ -91,12 +99,15 @@ jobs:
         run: |
           $setup = Get-Item build/installer/*.exe
           $dir = Join-Path $env:RUNNER_TEMP 'gitk-ng'
-          Start-Process $setup.FullName -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', "/DIR=$dir", '/TASKS=addtopath'
+          $inst = Start-Process $setup.FullName -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', "/DIR=$dir", '/TASKS=addtopath'
+          if ($inst.ExitCode) { throw "setup exited with $($inst.ExitCode)" }
           if (-not (Test-Path "$dir\gg.exe")) { throw 'gg.exe was not installed' }
           if ((Get-ItemProperty HKCU:\Environment).Path -notlike "*$dir*") { throw 'PATH was not extended' }
-          $p = Start-Process "$dir\gg.exe" -ArgumentList '--version' -Wait -PassThru
-          if ($p.ExitCode) { throw "gg --version: exit code $($p.ExitCode)" }
-          Start-Process "$dir\unins000.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          $ver = (& "$dir\gg.exe" --version | Out-String).Trim()
+          if ($LASTEXITCODE) { throw "gg --version: exit code $LASTEXITCODE" }
+          if ($ver -notlike "*${{ steps.version.outputs.version }}*") { throw "unexpected --version output: '$ver'" }
+          $uninst = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          if ($uninst.ExitCode) { throw "uninstall exited with $($uninst.ExitCode)" }
           # it finishes from a copy in %TEMP%
           $gone = { -not (Test-Path "$dir\gg.exe") -and (Get-ItemProperty HKCU:\Environment).Path -notlike "*$dir*" }
           for ($i = 0; $i -lt 60 -and -not (& $gone); $i++) { Start-Sleep 1 }
@@ -111,11 +122,22 @@ jobs:
             build/package/*.zip
             build/installer/*.exe
 
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: gitk-ng-${{ needs.windows.outputs.version }}-windows-x64
+          path: dist-release
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            build/package/*.zip
-            build/installer/*.exe
+            dist-release/package/*.zip
+            dist-release/installer/*.exe
+          fail_on_unmatched_files: true
           generate_release_notes: true
