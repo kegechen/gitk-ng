@@ -4,7 +4,9 @@
 #include "ImageDiff.h"
 
 #include <QBuffer>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QImageReader>
 #include <QProcess>
 
@@ -38,8 +40,12 @@ int BlobLoader::load(const BlobSource& oldSide, const BlobSource& newSide)
             if (job->pending.fetch_sub(1) != 1)
                 return;
             BlobPair& p = job->pair;
-            if (gen == m_gen && !p.oldSide.image.isNull() && !p.newSide.image.isNull())
+            if (gen != m_gen)
+                return;
+            if (!p.oldSide.image.isNull() && !p.newSide.image.isNull())
                 p.mask = diffMask(p.oldSide.image, p.newSide.image, &p.diffPixels);
+            if (gen != m_gen)
+                return;
             QMetaObject::invokeMethod(
                 this,
                 [this, job, gen] {
@@ -66,11 +72,16 @@ BlobData BlobLoader::read(const BlobSource& src, const QString& workDir, const s
     d.present = true;
 
     if (src.kind == BlobSource::File) {
-        QFile f(src.spec);
-        if (!f.exists()) {
+        const QFileInfo fi(src.spec);
+        if (!fi.exists()) {
             d.present = false;
             return d;
         }
+        if (!fi.isFile()) {
+            d.error = QStringLiteral("不是普通文件，无法按文件内容读取");
+            return d;
+        }
+        QFile f(src.spec);
         if (!f.open(QIODevice::ReadOnly)) {
             d.error = f.errorString();
             return d;
@@ -79,18 +90,43 @@ BlobData BlobLoader::read(const BlobSource& src, const QString& workDir, const s
             d.tooLarge = true;
             return d;
         }
-        d.data = f.readAll();
+        d.data = f.read(kMaxBytes + 1);
+        if (f.error() != QFileDevice::NoError) {
+            d.data.clear();
+            d.error = f.errorString();
+            return d;
+        }
+        if (d.data.size() > kMaxBytes) {
+            d.data.clear();
+            d.tooLarge = true;
+            return d;
+        }
     } else {
         QProcess p;
         Git::setup(p, workDir);
-        // git's messages untranslated: "does not exist" below is matched in them
-        QProcessEnvironment env = p.processEnvironment();
-        env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
-        env.insert(QStringLiteral("LANGUAGE"), QStringLiteral("C"));
-        p.setProcessEnvironment(env);
-        p.setArguments(Git::baseArgs() + QStringList{QStringLiteral("cat-file"), QStringLiteral("blob"), src.spec});
+        p.setArguments(Git::baseArgs() + QStringList{QStringLiteral("cat-file"), QStringLiteral("blob"), QStringLiteral("--"), src.spec});
         p.start();
-        if (!p.waitForStarted(15000)) {
+        QElapsedTimer startTimer;
+        startTimer.start();
+        bool started = false;
+        while ((!cancelled || !cancelled()) && startTimer.elapsed() < 15000) {
+            if (p.waitForStarted(50)) {
+                started = true;
+                break;
+            }
+            if (p.error() == QProcess::FailedToStart)
+                break;
+        }
+        if (cancelled && cancelled()) {
+            Git::killTree(&p);
+            p.waitForFinished(2000);
+            return d;
+        }
+        if (!started) {
+            if (p.state() != QProcess::NotRunning) {
+                Git::killTree(&p);
+                p.waitForFinished(2000);
+            }
             d.error = QStringLiteral("无法启动 git：") + p.errorString();
             return d;
         }
@@ -100,28 +136,40 @@ BlobData BlobLoader::read(const BlobSource& src, const QString& workDir, const s
             if (d.data.size() > kMaxBytes) {
                 d.data.clear();
                 d.tooLarge = true;
-                p.kill();
+                Git::killTree(&p);
                 p.waitForFinished(2000);
                 return d;
             }
             if (cancelled && cancelled()) { // superseded: stop reading, the result is dropped
                 d.data.clear();
-                p.kill();
+                Git::killTree(&p);
                 p.waitForFinished(2000);
                 return d;
             }
             if (!more && p.state() == QProcess::NotRunning)
                 break;
         }
+        if (p.state() != QProcess::NotRunning && !p.waitForFinished(5000)) {
+            Git::killTree(&p);
+            p.waitForFinished(2000);
+            d.data.clear();
+            d.error = QStringLiteral("读取文件内容超时，git 未能及时退出");
+            return d;
+        }
         d.data += p.readAllStandardOutput();
-        p.waitForFinished(5000);
+        if (d.data.size() > kMaxBytes) {
+            d.data.clear();
+            d.tooLarge = true;
+            return d;
+        }
         const int code = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
         if (code != 0) {
             d.data.clear();
             const QString err = QString::fromUtf8(p.readAllStandardError()).trimmed();
-            // "path 'x' does not exist in 'HEAD'", "path 'x' exists on disk, but not in the index":
-            // the file is not in that version (a merge, or a status the diff did not tell)
-            if (err.contains(QLatin1String("does not exist")) || err.contains(QLatin1String("but not in"))) {
+            // "path 'x' does not exist in 'HEAD'", "path 'x' exists on disk, but not in the index",
+            // or unborn HEAD ("Not a valid object name HEAD:..."): the file is not in that version.
+            if (err.contains(QLatin1String("does not exist")) || err.contains(QLatin1String("but not in")) ||
+                err.contains(QLatin1String("Not a valid object name"))) {
                 d.present = false;
                 return d;
             }

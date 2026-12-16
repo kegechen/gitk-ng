@@ -55,15 +55,20 @@ static const QProcessEnvironment& environment()
         e.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0")); // read-only: never touch the index
         e.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
         e.insert(QStringLiteral("GIT_PAGER"), QStringLiteral("cat"));
+        e.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+        e.insert(QStringLiteral("LANGUAGE"), QStringLiteral("C"));
         const QFileInfo gi(program());
         if (gi.isAbsolute()) {
             // Mimic the cmd\git.exe launcher: make git's own tool dirs visible to child processes.
             const QDir bin = gi.absoluteDir();
             QStringList extra{QDir::toNativeSeparators(bin.absolutePath())};
+#ifdef Q_OS_WIN
             const QString usrBin = QDir::cleanPath(bin.absoluteFilePath(QStringLiteral("../../usr/bin")));
             if (QFileInfo::exists(usrBin + QStringLiteral("/sh.exe")))
                 extra << QDir::toNativeSeparators(usrBin);
-            e.insert(QStringLiteral("PATH"), extra.join(QLatin1Char(';')) + QLatin1Char(';') + e.value(QStringLiteral("PATH")));
+#endif
+            const QChar sep = QDir::listSeparator();
+            e.insert(QStringLiteral("PATH"), extra.join(sep) + sep + e.value(QStringLiteral("PATH")));
         }
         return e;
     }();
@@ -75,14 +80,17 @@ QStringList baseArgs()
     return {QStringLiteral("-c"), QStringLiteral("core.quotepath=false"),
             QStringLiteral("-c"), QStringLiteral("log.showSignature=false"),
             QStringLiteral("-c"), QStringLiteral("color.ui=false"),
-            QStringLiteral("-c"), QStringLiteral("i18n.logOutputEncoding=UTF-8")};
+            QStringLiteral("-c"), QStringLiteral("i18n.logOutputEncoding=UTF-8"),
+            QStringLiteral("-c"), QStringLiteral("diff.mnemonicPrefix=false"),
+            QStringLiteral("-c"), QStringLiteral("diff.noprefix=false")};
 }
 
-void setup(QProcess& p, const QString& workDir)
+void setup(QProcess& p, const QString& workDir, bool nullStdin)
 {
     p.setProgram(program());
     p.setProcessEnvironment(environment());
-    p.setStandardInputFile(QProcess::nullDevice());
+    if (nullStdin)
+        p.setStandardInputFile(QProcess::nullDevice());
     if (!workDir.isEmpty())
         p.setWorkingDirectory(workDir);
 }
@@ -99,7 +107,7 @@ Result run(const QStringList& args, const QString& workDir, int timeoutMs)
         return r;
     }
     if (!p.waitForFinished(timeoutMs)) {
-        p.kill();
+        killTree(&p);
         p.waitForFinished(2000);
         r.err = QStringLiteral("超时：git %1 在 %2 秒内没有完成").arg(args.value(0)).arg(timeoutMs / 1000.0).toUtf8();
         return r;
@@ -110,32 +118,47 @@ Result run(const QStringList& args, const QString& workDir, int timeoutMs)
     return r;
 }
 
+namespace {
+class AsyncProcess : public QProcess {
+public:
+    explicit AsyncProcess(QObject* parent) : QProcess(parent) {}
+    std::shared_ptr<bool> done = std::make_shared<bool>(false);
+};
+} // namespace
+
 QProcess* runAsync(const QStringList& args, const QString& workDir, QObject* context, Callback cb)
 {
-    auto* p = new QProcess(context);
+    auto* p = new AsyncProcess(context);
     setup(*p, workDir);
     p->setArguments(baseArgs() + args);
-    auto done = std::make_shared<bool>(false);
-    QObject::connect(p, &QProcess::finished, p, [p, cb, done](int code, QProcess::ExitStatus st) {
-        if (*done)
+    const std::shared_ptr<bool> done = p->done;
+    const QPointer<QProcess> gp(p);
+    QObject* receiver = context ? context : static_cast<QObject*>(p);
+    QObject::connect(p, &QProcess::finished, receiver, [gp, cb, done](int code, QProcess::ExitStatus st) {
+        if (*done || !gp)
             return;
         *done = true;
         Result r;
-        r.out = p->readAllStandardOutput();
-        r.err = p->readAllStandardError();
+        r.out = gp->readAllStandardOutput();
+        r.err = gp->readAllStandardError();
         r.exitCode = st == QProcess::NormalExit ? code : -1;
-        p->deleteLater();
+        gp->deleteLater();
         cb(r);
     });
-    QObject::connect(p, &QProcess::errorOccurred, p, [p, cb, done](QProcess::ProcessError e) {
-        if (e != QProcess::FailedToStart || *done)
-            return;
-        *done = true;
-        Result r;
-        r.err = (QStringLiteral("无法启动 git：") + p->errorString()).toUtf8();
-        p->deleteLater();
-        cb(r);
-    });
+    // QueuedConnection guarantees `errorOccurred(FailedToStart)` never fires synchronously
+    // inside `p->start()` before the caller has finished initializing or assigning `p`.
+    QObject::connect(
+        p, &QProcess::errorOccurred, receiver,
+        [gp, cb, done](QProcess::ProcessError e) {
+            if (e != QProcess::FailedToStart || *done || !gp)
+                return;
+            *done = true;
+            Result r;
+            r.err = (QStringLiteral("无法启动 git：") + gp->errorString()).toUtf8();
+            gp->deleteLater();
+            cb(r);
+        },
+        Qt::QueuedConnection);
     p->start();
     return p;
 }
@@ -143,13 +166,19 @@ QProcess* runAsync(const QStringList& args, const QString& workDir, QObject* con
 void cancel(QPointer<QProcess>& p)
 {
     if (p) {
+        if (auto* ap = dynamic_cast<AsyncProcess*>(p.data()))
+            *ap->done = true; // also suppresses any already-queued errorOccurred event
         p->disconnect();
         if (p->state() == QProcess::NotRunning) {
             p->deleteLater();
         } else {
             // deleting it before the kill lands makes ~QProcess warn and block on it
             QObject::connect(p, &QProcess::finished, p, &QObject::deleteLater);
-            p->kill();
+            QObject::connect(p, &QProcess::errorOccurred, p, [raw = p.data()](QProcess::ProcessError e) {
+                if (e == QProcess::FailedToStart)
+                    raw->deleteLater();
+            });
+            killTree(p);
         }
     }
     p = nullptr;
@@ -219,8 +248,7 @@ void killTree(QProcess* p)
 bool startDetached(const QStringList& args, const QString& workDir)
 {
     QProcess p;
-    setup(p, workDir);
-    p.setStandardInputFile(QString());
+    setup(p, workDir, false);
     p.setArguments(baseArgs() + args);
     return p.startDetached();
 }

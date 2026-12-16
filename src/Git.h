@@ -25,9 +25,9 @@ QString program();
 // "-c" options applied to every invocation (stable, machine-readable output).
 QStringList baseArgs();
 
-// Prepare a QProcess (program, environment, cwd, stdin=null). Arguments are
+// Prepare a QProcess (program, environment, cwd, optionally stdin=null). Arguments are
 // NOT set; callers use setArguments(baseArgs() + args).
-void setup(QProcess& p, const QString& workDir);
+void setup(QProcess& p, const QString& workDir, bool nullStdin = true);
 
 // Blocking helper (use only from worker threads or for tiny commands).
 Result run(const QStringList& args, const QString& workDir, int timeoutMs = 60000);

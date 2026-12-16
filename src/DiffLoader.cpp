@@ -63,16 +63,16 @@ static QStringList buildArgs(const DiffRequest& r)
     }
     if (r.ignoreWs)
         a << QStringLiteral("-w");
-    if (r.kind == DiffRequest::Commit)
-        a << QString::fromLatin1(r.hash);
-    else if (r.kind == DiffRequest::Range) {
-        a << QString::fromLatin1(r.base);
+    if (r.kind == DiffRequest::Commit) {
+        a << QStringLiteral("--end-of-options") << QString::fromLatin1(r.hash);
+    } else if (r.kind == DiffRequest::Range) {
+        a << QStringLiteral("--end-of-options") << QString::fromLatin1(r.base);
         if (!r.hash.isEmpty())
             a << QString::fromLatin1(r.hash);
     }
     a << QStringLiteral("--");
     if (!r.path.isEmpty())
-        a << r.path;
+        a << (QStringLiteral(":(top,literal)") + r.path);
     return a;
 }
 
@@ -87,14 +87,32 @@ static std::shared_ptr<DiffResult> runJob(const DiffRequest& r, const QString& d
     Git::setup(p, dir);
     p.setArguments(Git::baseArgs() + buildArgs(r));
     p.start();
-    if (!p.waitForStarted(15000)) {
+    bool started = false;
+    while (!cancelled.load() && timer.elapsed() < 15000) {
+        if (p.waitForStarted(50)) {
+            started = true;
+            break;
+        }
+        if (p.error() == QProcess::FailedToStart)
+            break;
+    }
+    if (cancelled.load()) {
+        Git::killTree(&p);
+        p.waitForFinished(2000);
+        return nullptr;
+    }
+    if (!started) {
+        if (p.state() != QProcess::NotRunning) {
+            Git::killTree(&p);
+            p.waitForFinished(2000);
+        }
         res->error = QStringLiteral("无法启动 git：") + p.errorString();
         return res;
     }
     QByteArray out;
     for (;;) {
         if (cancelled.load()) {
-            p.kill();
+            Git::killTree(&p);
             p.waitForFinished(2000);
             return nullptr;
         }
@@ -102,7 +120,11 @@ static std::shared_ptr<DiffResult> runJob(const DiffRequest& r, const QString& d
         out += p.readAllStandardOutput();
         if (out.size() > DiffLoader::kMaxBytes) {
             res->bytesTruncated = true;
-            p.kill();
+            out.truncate(DiffLoader::kMaxBytes);
+            const qsizetype nl = out.lastIndexOf('\n');
+            if (nl >= 0)
+                out.truncate(nl + 1);
+            Git::killTree(&p);
             p.waitForFinished(2000);
             break;
         }
@@ -110,15 +132,28 @@ static std::shared_ptr<DiffResult> runJob(const DiffRequest& r, const QString& d
             break;
     }
     if (!res->bytesTruncated) {
-        out += p.readAllStandardOutput();
-        p.waitForFinished(5000);
-        const QByteArray err = p.readAllStandardError();
-        const int code = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
-        if (code != 0) {
-            res->error = QString::fromUtf8(err).trimmed();
-            if (res->error.isEmpty())
-                res->error = QStringLiteral("git 退出码 %1").arg(code);
+        if (p.state() != QProcess::NotRunning && !p.waitForFinished(5000)) {
+            Git::killTree(&p);
+            p.waitForFinished(2000);
+            res->error = QStringLiteral("读取差异超时，git 未能及时退出");
             return res;
+        }
+        out += p.readAllStandardOutput();
+        if (out.size() > DiffLoader::kMaxBytes) {
+            res->bytesTruncated = true;
+            out.truncate(DiffLoader::kMaxBytes);
+            const qsizetype nl = out.lastIndexOf('\n');
+            if (nl >= 0)
+                out.truncate(nl + 1);
+        } else {
+            const QByteArray err = p.readAllStandardError();
+            const int code = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+            if (code != 0) {
+                res->error = QString::fromUtf8(err).trimmed();
+                if (res->error.isEmpty())
+                    res->error = QStringLiteral("git 退出码 %1").arg(code);
+                return res;
+            }
         }
     }
     if (cancelled.load())
@@ -179,8 +214,9 @@ void DiffLoader::request(const DiffRequest& r)
     m_wantKey = key;
     if (r.cacheable()) {
         if (DiffResultPtr* c = m_cache.object(key)) {
+            const DiffResultPtr hit = *c;
             m_wantKey.clear();
-            emit loaded(*c);
+            emit loaded(hit);
             return;
         }
         if (m_inflight.contains(key)) { // a prefetch is already on it
@@ -201,19 +237,18 @@ void DiffLoader::prefetch(const DiffRequest& r)
     const QString key = r.key();
     if (m_cache.contains(key) || m_inflight.contains(key))
         return;
-    if (m_pool.activeThreadCount() >= 3)
+    if (m_inflight.size() >= 3)
         return;
     start(r, key);
 }
 
 void DiffLoader::cancel()
 {
-    if (!m_currentKey.isEmpty() && m_currentCancelable) {
-        if (Token t = m_inflight.value(m_currentKey)) {
-            t->store(true);
-            m_inflight.remove(m_currentKey);
-        }
+    for (auto it = m_inflight.begin(); it != m_inflight.end(); ++it) {
+        if (it.value())
+            it.value()->store(true);
     }
+    m_inflight.clear();
     m_currentKey.clear();
     m_wantKey.clear();
 }

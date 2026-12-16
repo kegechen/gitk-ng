@@ -32,6 +32,8 @@ public:
 
     void start();
     void cancel() { m_cancel = true; }
+    // Cancels and detaches so the UI thread never blocks waiting for `git log` to die on reload.
+    void abandon();
 
 signals:
     void batchReady(RawBatch batch);
